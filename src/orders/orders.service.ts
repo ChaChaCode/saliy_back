@@ -848,7 +848,16 @@ export class OrdersService {
     // чтобы гостевые заказы на эту же почту были видны сразу, даже если
     // привязка по userId ещё не выполнилась. Привязка при входе — подстраховка.
     const orders = await this.prisma.order.findMany({
-      where: email ? { OR: [{ userId }, { email }] } : { userId },
+      // Почту сравниваем без учёта регистра: аккаунт хранит её строчными, а в
+      // старых заказах покупатель мог ввести «Ivan@Gmail.com».
+      where: email
+        ? {
+            OR: [
+              { userId },
+              { email: { equals: email.trim(), mode: 'insensitive' } },
+            ],
+          }
+        : { userId },
       include: {
         items: {
           include: {

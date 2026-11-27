@@ -10,7 +10,7 @@ import {
   ArrayMinSize,
   Min,
 } from 'class-validator';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import { DeliveryType, PaymentMethod } from '@prisma/client';
 
 // Элемент заказа от клиента (ТОЛЬКО ID, размер, количество - НЕ ЦЕНЫ!)
@@ -45,6 +45,11 @@ export class CreateOrderDto {
   @IsString()
   phone: string;
 
+  // Почта хранится строчными и без пробелов по краям — как в аккаунте
+  // покупателя, иначе заказ не находится в «Моих заказах».
+  @Transform(({ value }) =>
+    typeof value === 'string' ? value.trim().toLowerCase() : value,
+  )
   @IsEmail()
   email: string;
 

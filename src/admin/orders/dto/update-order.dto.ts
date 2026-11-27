@@ -11,7 +11,7 @@ import {
   ValidateNested,
   Min,
 } from 'class-validator';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import { OrderStatus, DeliveryType, PaymentMethod } from '@prisma/client';
 
 /** Одна позиция при редактировании состава заказа (цены берём из БД, не от клиента) */
@@ -47,6 +47,7 @@ export class CreateManualOrderDto {
   @IsString() firstName: string;
   @IsString() lastName: string;
   @IsString() phone: string;
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim().toLowerCase() : value))
   @IsEmail() email: string;
   @IsOptional() @IsString() socialContact?: string;
   @IsOptional() @IsString() comment?: string;
@@ -86,6 +87,7 @@ export class UpdateOrderDto {
   @IsOptional() @IsString() firstName?: string;
   @IsOptional() @IsString() lastName?: string;
   @IsOptional() @IsString() phone?: string;
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim().toLowerCase() : value))
   @IsOptional() @IsEmail() email?: string;
   @IsOptional() @IsString() socialContact?: string;
   @IsOptional() @IsString() comment?: string;

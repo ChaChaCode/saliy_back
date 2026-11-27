@@ -37,7 +37,10 @@ async function linkGuestOrders(prisma: PrismaService, userId: string) {
     });
     if (!user) return;
     const linked = await prisma.order.updateMany({
-      where: { email: user.email, userId: null },
+      where: {
+        email: { equals: user.email.trim(), mode: 'insensitive' },
+        userId: null,
+      },
       data: { userId },
     });
     if (linked.count > 0) {
