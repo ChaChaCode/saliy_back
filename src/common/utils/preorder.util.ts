@@ -44,7 +44,6 @@ export async function changeReservedQuantity(
     size: string;
     quantity: number;
     isPreorder?: boolean;
-    preorderReady?: boolean;
   },
   release = false,
 ) {

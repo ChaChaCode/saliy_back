@@ -6,6 +6,8 @@ import {
   Matches,
   ValidateIf,
 } from 'class-validator';
+import { Transform } from 'class-transformer';
+import { normalizePhoneE164 } from '../../common/utils/phone.util';
 
 // Обязательные поля: можно не передавать, но null не принимается (иначе поле
 // стирается в БД — @IsOptional пропускает null без проверок).
@@ -33,6 +35,7 @@ export class UpdateProfileDto {
   @NotNullIfPresent()
   @IsString()
   @MaxLength(20)
+  @Transform(({ value }) => normalizePhoneE164(value).number || value)
   phone?: string;
 
   @IsOptional()

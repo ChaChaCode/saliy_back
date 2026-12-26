@@ -1,8 +1,10 @@
+import { isPrivateIp, isValidIp, lookupIpGeo } from '../../common/utils/ip-geo.utils';
 import {
   Injectable,
   Logger,
   ServiceUnavailableException,
   UnauthorizedException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -10,9 +12,20 @@ import { SimpleCacheService } from '../../common/cache/simple-cache.service';
 import { getAdminSecret } from '../../common/utils/jwt-secrets';
 import * as crypto from 'crypto';
 import { telegramApiBase } from '../../common/utils/telegram-api';
+import {
+  adminLoginKeyboard,
+  ADMIN_LOGIN_CHAT_ID,
+} from '../../common/utils/admin-login-telegram.util';
+import {
+  ADMIN_ACCESS_TTL_SECONDS,
+  ADMIN_SESSION_WINDOW_MS,
+  assertAdminTokenPayload,
+  adminSessionId,
+  touchAdminSession,
+} from '../../common/utils/admin-session.util';
 
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
-const TELEGRAM_CHANNEL_ID = '-1003644248789';
+const TELEGRAM_CHANNEL_ID = ADMIN_LOGIN_CHAT_ID;
 const LOGIN_REQUEST_TTL = 5 * 60 * 1000; // 5 минут
 // Связь сервера с Telegram нестабильна (часть запросов обрывается), поэтому
 // отправку повторяем с таймаутом на каждую попытку.
@@ -34,6 +47,13 @@ export class AdminAuthService {
    * Запросить вход через Telegram
    */
   async requestLogin(ip: string, userAgent: string) {
+    const blocked = await this.prisma.adminIpBlock.findUnique({
+      where: { ip },
+    });
+    if (blocked)
+      throw new ForbiddenException(
+        'IP заблокирован. Обратитесь к администратору.',
+      );
     const loginId = crypto.randomUUID();
     const verificationCode = this.generateVerificationCode();
     const expiresAt = new Date(Date.now() + LOGIN_REQUEST_TTL);
@@ -66,7 +86,9 @@ export class AdminAuthService {
       );
     }
 
-    this.logger.log(`Login request created: ${loginId} for IP ${ip}`);
+    this.logger.log(
+      `Login request created: ${loginId.slice(0, 8)}… for IP ${ip}`,
+    );
 
     return {
       loginId,
@@ -105,107 +127,75 @@ export class AdminAuthService {
     telegramUserId: string,
     telegramUserName: string,
   ) {
-    const request = await this.prisma.adminLoginRequest.findUnique({
-      where: { loginId },
-    });
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM admin_login_requests WHERE login_id = ${loginId} FOR UPDATE`;
 
-    if (!request) {
-      throw new UnauthorizedException('Запрос не найден');
-    }
-
-    if (request.expiresAt < new Date()) {
-      throw new UnauthorizedException('Запрос истёк');
-    }
-
-    // Находим или создаём админа по Telegram ID
-    let admin = await this.prisma.admin.findUnique({
-      where: { telegramId: telegramUserId },
-    });
-
-    if (!admin) {
-      // Создаём нового админа
-      admin = await this.prisma.admin.create({
-        data: {
-          telegramId: telegramUserId,
-          name: telegramUserName,
-          role: 'SUPER_ADMIN', // Первый вход = SUPER_ADMIN
-          isActive: true,
-        },
+      const request = await tx.adminLoginRequest.findUnique({
+        where: { loginId },
       });
 
-      this.logger.log(`New admin created: ${admin.name} (Telegram ID: ${telegramUserId})`);
-    } else if (!admin.isActive) {
-      throw new UnauthorizedException('Администратор деактивирован');
-    }
-
-    // Генерируем токен
-    const token = this.jwtService.sign(
-      {
-        sub: admin.id,
-        type: 'admin',
-        name: admin.name,
-        role: admin.role,
-      },
-      {
-        secret: getAdminSecret(),
-        expiresIn: '24h',
-      },
-    );
-
-    // Обновляем запрос
-    await this.prisma.adminLoginRequest.update({
-      where: { loginId },
-      data: {
-        approved: true,
-        token,
-      },
-    });
-
-    this.logger.log(`Login approved: ${loginId} for admin ${admin.name}`);
-
-    return { token };
-  }
-
-  /**
-   * Отозвать токен
-   */
-  async revokeToken(token: string) {
-    const revokedKey = `admin:revoked_token:${token}`;
-    // Сохраняем на 24 часа (время жизни токена)
-    await this.cacheService.set(revokedKey, true, 24 * 60 * 60 * 1000);
-    this.logger.log('Token revoked');
-  }
-
-  /**
-   * Refresh токена
-   */
-  async refreshToken(oldToken: string) {
-    try {
-      const payload = this.jwtService.verify(oldToken, {
-        secret: getAdminSecret(),
-      });
-
-      // Проверяем, не отозван ли токен
-      const revokedKey = `admin:revoked_token:${oldToken}`;
-      if (await this.cacheService.has(revokedKey)) {
-        throw new UnauthorizedException('Токен отозван');
+      if (!request) {
+        throw new UnauthorizedException('Запрос не найден');
       }
 
-      const admin = await this.prisma.admin.findUnique({
-        where: { id: payload.sub },
-      });
-
-      if (!admin || !admin.isActive) {
-        throw new UnauthorizedException('Администратор не найден или деактивирован');
+      if (request.expiresAt < new Date()) {
+        throw new UnauthorizedException('Запрос истёк');
       }
 
-      // Генерируем новый токен
-      const newToken = this.jwtService.sign(
+      // Находим или создаём админа по Telegram ID
+      if (request.approved && request.token) {
+        const payload = this.jwtService.verify(request.token, {
+          secret: getAdminSecret(),
+          algorithms: ['HS256'],
+        });
+        assertAdminTokenPayload(payload);
+        const existing = await tx.admin.findUnique({
+          where: { id: payload.sub },
+        });
+        if (!existing?.isActive)
+          throw new UnauthorizedException('Administrator inactive');
+        const session = await tx.adminSession.findUnique({
+          where: { id: adminSessionId(payload, request.token) },
+        });
+        if (session?.revokedAt || (payload.sid && !session))
+          throw new UnauthorizedException('Session ended');
+        return { token: request.token, adminName: existing.name };
+      }
+
+      let admin = await tx.admin.findUnique({
+        where: { telegramId: telegramUserId },
+      });
+
+      if (!admin) {
+        // Создаём нового админа
+        admin = await tx.admin.create({
+          data: {
+            telegramId: telegramUserId,
+            name: telegramUserName,
+            role: 'SUPER_ADMIN', // Первый вход = SUPER_ADMIN
+            isActive: true,
+          },
+        });
+
+        this.logger.log(
+          `New admin created: ${admin.name} (Telegram ID: ${telegramUserId})`,
+        );
+      } else if (!admin.isActive) {
+        throw new UnauthorizedException('Администратор деактивирован');
+      }
+
+      const session = await tx.adminSession.create({
+        data: { adminId: admin.id },
+      });
+      // Генерируем токен
+      const token = this.jwtService.sign(
         {
           sub: admin.id,
           type: 'admin',
           name: admin.name,
           role: admin.role,
+          sid: session.id,
+          sv: session.tokenVersion,
         },
         {
           secret: getAdminSecret(),
@@ -213,13 +203,135 @@ export class AdminAuthService {
         },
       );
 
-      return {
-        token: newToken,
-        expiresIn: 86400, // 24 часа
-      };
-    } catch (error) {
+      // Обновляем запрос
+      await tx.adminLoginRequest.update({
+        where: { loginId },
+        data: {
+          approved: true,
+          token,
+        },
+      });
+
+      this.logger.log(
+        `Login approved: ${loginId.slice(0, 8)}... for admin ${admin.name}`,
+      );
+
+      return { token, adminName: admin.name };
+    });
+  }
+
+  async getLoginRequest(loginId: string) {
+    return this.prisma.adminLoginRequest.findUnique({ where: { loginId } });
+  }
+
+  async blockIP(ip: string) {
+    await this.prisma.adminIpBlock.upsert({
+      where: { ip },
+      create: { ip, reason: 'Заблокировано через Telegram' },
+      update: { reason: 'Заблокировано через Telegram', blockedAt: new Date() },
+    });
+  }
+
+  async unblockIP(ip: string) {
+    await this.prisma.adminIpBlock.deleteMany({ where: { ip } });
+  }
+
+  async expireLoginRequest(loginId: string) {
+    await this.prisma.adminLoginRequest.update({
+      where: { loginId },
+      data: { expiresAt: new Date(0) },
+    });
+  }
+
+  /**
+   * Отозвать токен
+   */
+  async revokeToken(token: string) {
+    let payload: any;
+    try {
+      payload = this.jwtService.verify(token, {
+        secret: getAdminSecret(),
+        algorithms: ['HS256'],
+        ignoreExpiration: true,
+      });
+      assertAdminTokenPayload(payload);
+    } catch {
+      return;
+    }
+    const admin = await this.prisma.admin.findUnique({
+      where: { id: payload.sub },
+    });
+    if (!admin) return;
+    const id = adminSessionId(payload, token);
+    await this.prisma.adminSession.upsert({
+      where: { id },
+      create: { id, adminId: payload.sub, revokedAt: new Date() },
+      update: { revokedAt: new Date() },
+    });
+    const revokedKey = `admin:revoked_token:${token}`;
+    await this.cacheService.set(revokedKey, true, ADMIN_SESSION_WINDOW_MS);
+    this.logger.log('Token revoked');
+  }
+
+  /**
+   * Refresh токена
+   */
+  async refreshToken(oldToken: string) {
+    let payload: any;
+    try {
+      payload = this.jwtService.verify(oldToken, {
+        secret: getAdminSecret(),
+        algorithms: ['HS256'],
+        ignoreExpiration: true,
+      });
+      assertAdminTokenPayload(payload);
+    } catch {
       throw new UnauthorizedException('Недействительный токен');
     }
+
+    // Проверяем, не отозван ли токен
+    const revokedKey = `admin:revoked_token:${oldToken}`;
+    if (await this.cacheService.has(revokedKey)) {
+      throw new UnauthorizedException('Токен отозван');
+    }
+
+    const admin = await this.prisma.admin.findUnique({
+      where: { id: payload.sub },
+    });
+
+    if (!admin || !admin.isActive) {
+      throw new UnauthorizedException(
+        'Администратор не найден или деактивирован',
+      );
+    }
+
+    const session = await touchAdminSession(
+      this.prisma,
+      payload,
+      oldToken,
+      true,
+    );
+
+    // Генерируем новый токен
+    const newToken = this.jwtService.sign(
+      {
+        sub: admin.id,
+        type: 'admin',
+        name: admin.name,
+        role: admin.role,
+        sid: session.id,
+        sv: session.version,
+      },
+      {
+        secret: getAdminSecret(),
+        expiresIn: '24h',
+      },
+    );
+
+    return {
+      token: newToken,
+      expiresIn: ADMIN_ACCESS_TTL_SECONDS,
+    };
   }
 
   /**
@@ -285,20 +397,7 @@ export class AdminAuthService {
               chat_id: TELEGRAM_CHANNEL_ID,
               text: message,
               parse_mode: 'HTML',
-              reply_markup: {
-                inline_keyboard: [
-                  [
-                    {
-                      text: '✅ Подтвердить',
-                      callback_data: `admin_approve:${loginId}`,
-                    },
-                    {
-                      text: '❌ Блок IP',
-                      callback_data: `admin_block:${ip}`,
-                    },
-                  ],
-                ],
-              },
+              reply_markup: adminLoginKeyboard(loginId, 'pending'),
             }),
           },
         );
@@ -349,33 +448,24 @@ export class AdminAuthService {
   private async getGeoLocation(
     ip: string,
   ): Promise<{ country: string; city: string; isp: string }> {
-    try {
-      if (
-        ip === '127.0.0.1' ||
-        ip === '::1' ||
-        ip.startsWith('192.168.') ||
-        ip.startsWith('10.')
-      ) {
-        return { country: 'Local', city: 'Local', isp: 'Local Network' };
-      }
-
-      const response = await fetch(
-        `http://ip-api.com/json/${ip}?fields=status,country,city,isp&lang=ru`,
-      );
-      const data = await response.json();
-
-      if (data.status === 'success') {
-        return {
-          country: data.country || 'Неизвестно',
-          city: data.city || 'Неизвестно',
-          isp: data.isp || 'Неизвестно',
-        };
-      }
-    } catch (error) {
-      this.logger.debug(`Failed to get geolocation: ${error.message}`);
+    const clean = ip?.startsWith('::ffff:') ? ip.slice(7) : ip;
+    if (isValidIp(clean) && isPrivateIp(clean)) {
+      return { country: 'Local', city: 'Local', isp: 'Local Network' };
     }
 
-    return { country: 'Неизвестно', city: 'Неизвестно', isp: 'Неизвестно' };
+    // ipwho.is → ipinfo.io (lookupIpGeo): ip-api.com с прода недоступен
+    // с 18.11.2026, и каждый вход ждал обрыва ~10 секунд.
+    const geo = await lookupIpGeo(clean, {
+      onError: (source, error) =>
+        this.logger.warn(
+          `Failed to get geolocation for IP ${clean} (${source}): ${(error instanceof Error ? error.message : String(error))}`,
+        ),
+    });
+    return {
+      country: geo?.country || 'Неизвестно',
+      city: geo?.city || 'Неизвестно',
+      isp: geo?.isp || 'Неизвестно',
+    };
   }
 
   /**

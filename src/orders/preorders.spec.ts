@@ -344,6 +344,93 @@ describe('Preorders', () => {
     }
   });
 
+  it('restores a late paid order when stock returns and the manager creates an invoice', async () => {
+    const t = setup();
+    const order = await t.create();
+    await t.orders.updatePaymentStatus(order.orderNumber, 'CANCELED');
+    t.state().products[0].stock.M = 0;
+    await t.orders.updatePaymentStatus(order.orderNumber, 'PAID');
+    t.state().products[0].stock.M = 2;
+
+    const result = await t.admin.createCdekInvoice(order.orderNumber);
+    expect(result).toMatchObject({
+      isPaid: true,
+      inventoryReleased: false,
+      status: 'CONFIRMED',
+      cancelReason: null,
+      cdekUuid: 'cdek',
+    });
+    expect(t.state().products[0]).toMatchObject({
+      stock: { M: 1 },
+      salesCount: 1,
+    });
+    await expect(t.admin.createCdekInvoice(order.orderNumber)).rejects.toThrow(
+      'уже создана',
+    );
+    expect(t.state().products[0].stock.M).toBe(1);
+    expect(t.delivery.createCdekOrder).toHaveBeenCalledTimes(1);
+  });
+
+  it('rolls back all recovered reservations when one size is unavailable', async () => {
+    const t = setup();
+    const order = await t.create([
+      { productId: 1, size: 'M', quantity: 1 },
+      { productId: 2, size: 'M', quantity: 1 },
+    ]);
+    await t.orders.updatePaymentStatus(order.orderNumber, 'CANCELED');
+    t.state().products[1].stock.M = 0;
+    await t.orders.updatePaymentStatus(order.orderNumber, 'PAID');
+    const before = structuredClone(t.state());
+
+    await expect(t.admin.createCdekInvoice(order.orderNumber)).rejects.toThrow(
+      'Regular (M): доступно только 0 шт',
+    );
+    expect(t.state()).toEqual(before);
+    expect(t.delivery.createCdekOrder).not.toHaveBeenCalled();
+  });
+
+  it('retains the recovered reservation after a CDEK failure without reserving twice on retry', async () => {
+    const t = setup();
+    const order = await t.create();
+    await t.orders.updatePaymentStatus(order.orderNumber, 'CANCELED');
+    t.state().products[0].stock.M = 0;
+    await t.orders.updatePaymentStatus(order.orderNumber, 'PAID');
+    t.state().products[0].stock.M = 2;
+    t.delivery.createCdekOrder.mockRejectedValueOnce(
+      new Error('CDEK unavailable'),
+    );
+
+    await expect(t.admin.createCdekInvoice(order.orderNumber)).rejects.toThrow(
+      'CDEK unavailable',
+    );
+    expect(t.state().order.inventoryReleased).toBe(false);
+    await t.admin.createCdekInvoice(order.orderNumber);
+    expect(t.state().products[0]).toMatchObject({
+      stock: { M: 1 },
+      salesCount: 1,
+    });
+    expect(t.state().order.cdekUuid).toBe('cdek');
+  });
+
+  it.each(['CANCELLED', 'REFUNDED', 'PAYMENT_FAILED', 'SHIPPED', 'DELIVERED'])(
+    'does not recover a released reservation for a %s order',
+    async (status) => {
+      const t = setup();
+      const order = await t.create();
+      Object.assign(t.state().order, {
+        isPaid: true,
+        inventoryReleased: true,
+        status,
+      });
+      const before = structuredClone(t.state());
+      await expect(
+        t.admin.createCdekInvoice(order.orderNumber),
+      ).rejects.toThrow();
+      expect(t.state()).toEqual(before);
+      expect(t.delivery.createCdekOrder).not.toHaveBeenCalled();
+    },
+  );
+
   it('keeps ordinary orders on the existing payment and delivery path', async () => {
     const t = setup();
     const order = await t.create([{ productId: 2, size: 'M', quantity: 1 }]);

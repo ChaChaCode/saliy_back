@@ -3,7 +3,7 @@ import {
   lockProducts,
   changeReservedQuantity,
 } from '../common/utils/preorder.util';
-import { TbankPayService } from '../payment/tbank-pay.service';
+import { TbankPayService, PaymentStatus } from '../payment/tbank-pay.service';
 import { YandexPayService } from '../payment/yandex-pay.service';
 import { buildYandexCart } from '../payment/yandex-pay.cart';
 import {
@@ -12,9 +12,11 @@ import {
   Logger,
   Inject,
   forwardRef,
+  NotFoundException,
+  BadGatewayException,
 } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
-import { OrderStatus, PaymentMethod, DeliveryType } from '@prisma/client';
+import { OrderStatus, PaymentMethod, DeliveryType, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateOrderDto } from './orders.dto';
 import { EmailService } from '../common/email/email.service';
@@ -23,6 +25,14 @@ import { CartService } from '../cart/cart.service';
 import { AdminSettingsService } from '../admin/settings/admin-settings.service';
 import { pickMainImage } from '../common/utils/product-image.util';
 import { DeliveryService } from '../delivery/delivery.service';
+import { PaymentMonitorService } from './payment-monitor.service';
+import { requirePhoneE164 } from '../common/utils/phone.util';
+
+interface BankPaymentSnapshot {
+  bankStatus: string | null;
+  paymentStatus: PaymentStatus;
+  bankAmount: number | null;
+}
 
 @Injectable()
 export class OrdersService {
@@ -38,6 +48,7 @@ export class OrdersService {
     private readonly tbankPayService: TbankPayService,
     private readonly deliveryService: DeliveryService,
     private readonly yandexPayService: YandexPayService,
+    private readonly paymentMonitor?: PaymentMonitorService,
   ) {}
 
   /**
@@ -45,6 +56,7 @@ export class OrdersService {
    * ВАЖНО: Валидация товаров и цен на сервере!
    */
   async createOrder(dto: CreateOrderDto, userId?: string) {
+    dto = { ...dto, phone: requirePhoneE164(dto.phone) };
     if (
       dto.paymentMethod === PaymentMethod.YANDEX_PAY &&
       !this.yandexPayService.isConfigured()
@@ -166,7 +178,6 @@ export class OrdersService {
               price: item.price,
               discount: item.discount,
               isPreorder: item.isPreorder,
-              preorderReady: item.preorderReady ?? false,
             })),
           },
         } as any,
@@ -262,7 +273,6 @@ export class OrdersService {
         price: item.price,
         discount: item.discount,
         isPreorder: item.isPreorder,
-        preorderReady: item.preorderReady ?? false,
         finalPrice: item.finalPrice,
         totalPrice: item.totalPrice,
         imageUrl: item.imageUrl,
@@ -331,7 +341,6 @@ export class OrdersService {
         price: item.price,
         discount: item.discount,
         isPreorder: item.isPreorder,
-        preorderReady: item.preorderReady ?? false,
         finalPrice: item.finalPrice,
         totalPrice: item.totalPrice,
         imageUrl: item.imageUrl,
@@ -375,6 +384,7 @@ export class OrdersService {
     pickupPoint?: string;
     deliveryPrice?: number;
   }) {
+    dto = { ...dto, phone: requirePhoneE164(dto.phone) };
     const validatedItems = await this.validateOrderItems(dto.items);
     const subtotal = validatedItems.reduce((s, i) => s + i.totalPrice, 0);
     const deliveryPrice = dto.deliveryPrice ?? 0;
@@ -443,7 +453,6 @@ export class OrdersService {
               price: item.price,
               discount: item.discount,
               isPreorder: item.isPreorder,
-              preorderReady: item.preorderReady ?? false,
             })),
           },
         } as any,
@@ -787,7 +796,6 @@ export class OrdersService {
         price: item.price,
         discount: item.discount,
         isPreorder: item.isPreorder,
-        preorderReady: item.preorderReady ?? false,
         finalPrice,
         totalPrice: finalPrice * item.quantity,
         imageUrl,
@@ -903,7 +911,6 @@ export class OrdersService {
           price: item.price,
           discount: item.discount,
           isPreorder: item.isPreorder,
-          preorderReady: item.preorderReady ?? false,
           finalPrice,
           totalPrice: finalPrice * item.quantity,
           imageUrl,
@@ -1027,12 +1034,14 @@ export class OrdersService {
               isPaid: true,
               status: OrderStatus.PROCESSING,
               cancelReason:
-                'Оплата после отмены: не удалось восстановить резерв. Требуется проверка менеджера',
+                `Оплата после отмены: не удалось восстановить резерв. Требуется проверка менеджера. ${error.message}`.slice(0, 1000),
             },
           });
         });
       if (transition.count === 0)
         return this.prisma.order.findUnique({ where: { orderNumber } });
+
+      await this.paymentMonitor?.notifyStockIssue(orderNumber);
 
       if (previous?.userId) {
         try {
@@ -1291,7 +1300,7 @@ export class OrdersService {
     orderNumber: string,
     paymentId?: string,
     declineReason?: string,
-  ): Promise<void> {
+  ): Promise<BankPaymentSnapshot> {
     const order = await this.prisma.order.findUnique({
       where: { orderNumber },
     });
@@ -1309,14 +1318,16 @@ export class OrdersService {
     const state = await this.tbankPayService.getState(order.paymentId);
     // Частичный возврат записывает сам эндпоинт возврата, а сумма платежа после
     // него уже не совпадает с суммой заказа — уведомление просто принимаем.
-    if (state.Status === 'PARTIAL_REFUNDED') return;
     if (
       String(state.PaymentId) !== order.paymentId ||
       state.OrderId !== orderNumber ||
-      (state.Status !== 'REFUNDED' &&
+      (!['REFUNDED', 'PARTIAL_REFUNDED'].includes(state.Status) &&
         state.Amount !== Math.round(order.total * 100))
     )
       throw new BadRequestException('Реквизиты платежа не совпадают');
+    if (state.Status === 'PARTIAL_REFUNDED') {
+      return { bankStatus: state.Status, paymentStatus: 'PAID', bankAmount: state.Amount / 100 };
+    }
     const mappedStatus = this.tbankPayService.mapStatus(state.Status);
     const reason = declineReason ?? this.tbankPayService.describeDecline(state);
     if (
@@ -1331,6 +1342,7 @@ export class OrdersService {
       );
     else if (reason && !order.isPaid)
       await this.noteDeclinedAttempt(orderNumber, reason);
+    return { bankStatus: state.Status, paymentStatus: mappedStatus, bankAmount: state.Amount / 100 };
   }
 
   /**
@@ -1364,14 +1376,13 @@ export class OrdersService {
 
   /**
    * Статус оплаты Яндекс Пэй берём только из API Яндекса, не из уведомления.
-   * Неизвестный или чужой заказ пропускаем молча: повтор уведомления это не
-   * исправит, а Яндекс повторяет до суток всё, что не получило 200.
+   * Неизвестный или чужой заказ пропускаем: повтор уведомления это не исправит.
    */
-  async confirmYandexByApi(orderNumber: string): Promise<void> {
+  async confirmYandexByApi(orderNumber: string): Promise<BankPaymentSnapshot | null> {
     const order = await this.prisma.order.findUnique({ where: { orderNumber } });
     if (!order || order.paymentMethod !== PaymentMethod.YANDEX_PAY) {
       this.logger.warn(`Яндекс Пэй: заказ ${orderNumber} не найден среди заказов Яндекса`);
-      return;
+      return null;
     }
     const remote = await this.yandexPayService.getOrder(orderNumber);
     const mappedStatus = this.yandexPayService.mapStatus(remote.paymentStatus);
@@ -1397,6 +1408,42 @@ export class OrdersService {
         remote.paymentStatus ?? undefined,
         remote.reason ?? undefined,
       );
+    return {
+      bankStatus: remote.paymentStatus,
+      paymentStatus: mappedStatus,
+      bankAmount: remote.orderAmount,
+    };
+  }
+
+  /** Protected admin operation: reads the provider, then returns the reconciled order state. */
+  async refreshOrderPayment(orderNumber: string) {
+    const order = await this.prisma.order.findUnique({ where: { orderNumber } });
+    if (!order) throw new NotFoundException(`Заказ ${orderNumber} не найден`);
+    if (!order.paymentId) throw new BadRequestException('Платёж не был инициирован');
+    let payment: BankPaymentSnapshot;
+    if (order.paymentMethod === PaymentMethod.CARD_ONLINE) {
+      payment = await this.confirmTbankByApi(orderNumber);
+    } else if (order.paymentMethod === PaymentMethod.YANDEX_PAY) {
+      const checked = await this.confirmYandexByApi(orderNumber);
+      if (!checked) throw new BadRequestException('Платёж Яндекс Пэй не найден');
+      payment = checked;
+    } else {
+      throw new BadRequestException('Для этого способа оплаты нет проверки в банке');
+    }
+    const current = await this.prisma.order.findUniqueOrThrow({ where: { orderNumber } });
+    return {
+      orderNumber,
+      paymentMethod: current.paymentMethod,
+      paymentId: current.paymentId,
+      ...payment,
+      checkedAt: new Date().toISOString(),
+      isPaid: current.isPaid,
+      status: current.status,
+      inventoryReleased: current.inventoryReleased,
+      total: current.total,
+      refundedAmount: current.refundedAmount,
+      cancelReason: current.cancelReason,
+    };
   }
 
   /**
@@ -1486,7 +1533,7 @@ export class OrdersService {
    */
   private getPendingTimeoutMin(): number {
     const v = parseInt(process.env.ORDER_PENDING_TIMEOUT_MIN || '25', 10);
-    return Number.isFinite(v) && v > 0 ? v : 25;
+    return Math.max(Number.isFinite(v) && v > 0 ? v : 25, this.getPaymentLinkTtlMin() + 10);
   }
 
   /**
@@ -1499,16 +1546,57 @@ export class OrdersService {
     return Number.isFinite(v) && v > 0 ? v : 15;
   }
 
-  @Cron(CronExpression.EVERY_MINUTE, { name: 'poll-tbank-payments' })
+  @Cron(CronExpression.EVERY_MINUTE, { name: 'reconcile-payments', waitForCompletion: true })
+  async reconcilePayments(): Promise<void> {
+    try {
+      await this.paymentMonitor!.runExclusive('cron:reconcile-payments', async () => {
+        await this.pollTbankPayments();
+        await this.pollYandexPayments();
+        await this.cancelExpiredOrders();
+        const unresolved = await this.prisma.order.findMany({
+          where: { isPaid: true, inventoryReleased: true, status: OrderStatus.PROCESSING },
+          select: { orderNumber: true },
+        });
+        for (const order of unresolved) {
+          await this.paymentMonitor!.notifyStockIssue(order.orderNumber);
+        }
+      });
+    } catch (error: any) {
+      this.logger.error(`Ошибка фоновой проверки платежей: ${error.message}`);
+    }
+  }
+
+  private paymentReconciliationWhere(paymentMethod: PaymentMethod): Prisma.OrderWhereInput {
+    const raw = Number(process.env.ORDER_LATE_PAYMENT_WINDOW_HOURS || 24);
+    const hours = Number.isFinite(raw) && raw > 0 ? Math.min(raw, 168) : 24;
+    return {
+      isPaid: false,
+      paymentMethod,
+      paymentId: { not: null },
+      OR: [
+        { status: OrderStatus.PENDING },
+        {
+          inventoryReleased: true,
+          createdAt: { gte: new Date(Date.now() - hours * 60 * 60 * 1000) },
+          OR: [
+            { status: OrderStatus.PAYMENT_FAILED },
+            {
+              status: OrderStatus.CANCELLED,
+              OR: [
+                { cancelReason: { startsWith: 'Не оплачен в течение ' } },
+                { cancelReason: { startsWith: 'Оплата отменена / истёк срок платёжной ссылки' } },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+  }
+
   async pollTbankPayments(): Promise<void> {
     if (process.env.TBANK_POLLING_ENABLED === 'false') return;
     const pending = await this.prisma.order.findMany({
-      where: {
-        status: OrderStatus.PENDING,
-        isPaid: false,
-        paymentMethod: PaymentMethod.CARD_ONLINE,
-        paymentId: { not: null },
-      },
+      where: this.paymentReconciliationWhere(PaymentMethod.CARD_ONLINE),
       select: { orderNumber: true },
     });
     for (const order of pending) {
@@ -1523,7 +1611,6 @@ export class OrdersService {
   }
 
   // Подстраховка к уведомлениям: Яндекс может не достучаться до сервера.
-  @Cron(CronExpression.EVERY_MINUTE, { name: 'poll-yandex-payments' })
   async pollYandexPayments(): Promise<void> {
     if (
       process.env.YANDEX_POLLING_ENABLED === 'false' ||
@@ -1531,12 +1618,7 @@ export class OrdersService {
     )
       return;
     const pending = await this.prisma.order.findMany({
-      where: {
-        status: OrderStatus.PENDING,
-        isPaid: false,
-        paymentMethod: PaymentMethod.YANDEX_PAY,
-        paymentId: { not: null },
-      },
+      where: this.paymentReconciliationWhere(PaymentMethod.YANDEX_PAY),
       select: { orderNumber: true },
     });
     for (const order of pending) {
@@ -1548,7 +1630,6 @@ export class OrdersService {
     }
   }
 
-  @Cron(CronExpression.EVERY_MINUTE, { name: 'cancel-expired-orders' })
   async cancelExpiredOrders(): Promise<void> {
     const timeoutMin = this.getPendingTimeoutMin();
     const cutoff = new Date(Date.now() - timeoutMin * 60 * 1000);
@@ -1566,7 +1647,7 @@ export class OrdersService {
           ],
         },
       },
-      select: { orderNumber: true, cancelReason: true },
+      select: { orderNumber: true, cancelReason: true, paymentId: true, paymentMethod: true },
     });
 
     if (expired.length === 0) {
@@ -1575,6 +1656,27 @@ export class OrdersService {
 
     for (const order of expired) {
       try {
+        if (
+          order.paymentId &&
+          [PaymentMethod.CARD_ONLINE, PaymentMethod.YANDEX_PAY].includes(order.paymentMethod as any)
+        ) {
+          // A failed/unknown bank response is not evidence that the payment failed.
+          // Keep the reservation and retry next minute when the provider is unavailable.
+          const checked = await this.refreshOrderPayment(order.orderNumber);
+          order.cancelReason = checked.cancelReason;
+          if (!checked.bankStatus) {
+            this.logger.warn(`Автоотмена ${order.orderNumber} отложена: банк не вернул статус`);
+            continue;
+          }
+          if (checked.isPaid || checked.status !== OrderStatus.PENDING) continue;
+          if (
+            checked.paymentStatus === 'PENDING' &&
+            !['NEW', 'FORM_SHOWED', 'AUTH_FAIL', 'PENDING'].includes(checked.bankStatus)
+          ) {
+            this.logger.warn(`Автоотмена ${order.orderNumber} отложена: платёж обрабатывается или статус неизвестен (${checked.bankStatus})`);
+            continue;
+          }
+        }
         // Причину отклонённой попытки (noteDeclinedAttempt) не затираем.
         const cancelled = await this.releaseUnpaidOrder(
           order.orderNumber,
@@ -1641,27 +1743,50 @@ export class OrdersService {
   }
 
   /**
-   * Отправить email-чек об УСПЕШНОЙ оплате заказа.
-   * Вызывается из updatePaymentStatus при первом переходе заказа в isPaid=true
-   * (по webhook от платёжки). Для онлайн-оплат это единственное место отправки чека —
-   * чтобы клиент не получал «успешный» чек до фактической оплаты.
+   * Повторная отправка стандартного подтверждения из админки.
+   * Не меняет оплату, резерв или доставку заказа.
    */
-  private async sendPaidOrderReceipt(orderNumber: string): Promise<void> {
+  async resendPaidOrderReceipt(orderNumber: string) {
+    const order = await this.prisma.order.findUnique({ where: { orderNumber }, include: { items: true } });
+    if (!order) throw new NotFoundException(`Заказ ${orderNumber} не найден`);
+    if (
+      !order.isPaid ||
+      [OrderStatus.CANCELLED, OrderStatus.REFUNDED, OrderStatus.PAYMENT_FAILED].includes(order.status as any)
+    ) {
+      throw new BadRequestException('Чек можно повторно отправить только по оплаченному действующему заказу');
+    }
+    if (!(await this.sendReceiptForOrder(order))) {
+      throw new BadGatewayException('Не удалось отправить чек. Попробуйте позже');
+    }
+    return { success: true, orderNumber, sentTo: order.email };
+  }
+
+  /** Автоматическое подтверждение при первом переходе заказа в isPaid=true. */
+  private async sendPaidOrderReceipt(orderNumber: string): Promise<boolean> {
     const order = await this.prisma.order.findUnique({
       where: { orderNumber },
       include: { items: true },
     });
-    if (!order) {
-      this.logger.warn(`Чек не отправлен: заказ ${orderNumber} не найден`);
-      return;
+    if (
+      !order || !order.isPaid ||
+      [OrderStatus.CANCELLED, OrderStatus.REFUNDED, OrderStatus.PAYMENT_FAILED].includes(order.status as any)
+    ) {
+      this.logger.warn(`Чек не отправлен: заказ ${orderNumber} отсутствует, не оплачен или отменён`);
+      return false;
     }
+
+    return this.sendReceiptForOrder(order);
+  }
+
+  private async sendReceiptForOrder(order: Prisma.OrderGetPayload<{ include: { items: true } }>): Promise<boolean> {
+    const orderNumber = order.orderNumber;
 
     const subtotal = order.subtotal;
     const discountAmount = order.discountAmount;
     // originalSubtotal = сумма товаров до скидки (subtotal уже без доставки)
     const originalSubtotal = subtotal + discountAmount;
 
-    await this.emailService.sendOrderConfirmation(order.email, {
+    const sent = await this.emailService.sendOrderConfirmation(order.email, {
       orderNumber: order.orderNumber,
       firstName: order.firstName,
       lastName: order.lastName,
@@ -1681,8 +1806,11 @@ export class OrdersService {
       paymentMethod: order.paymentMethod,
     });
 
-    this.logger.log(
-      `Email-чек об оплате отправлен: ${order.email} (${orderNumber})`,
-    );
+    if (sent) {
+      this.logger.log(`Email-чек об оплате отправлен: ${order.email} (${orderNumber})`);
+    } else {
+      this.logger.warn(`Email-чек об оплате не отправлен (${orderNumber})`);
+    }
+    return sent;
   }
 }

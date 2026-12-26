@@ -2,7 +2,7 @@ import { AdminAuthService } from './admin-auth.service';
 
 describe('Admin login delivery', () => {
   function setup(sent: boolean) {
-    const prisma = { adminLoginRequest: { create: jest.fn(), delete: jest.fn().mockResolvedValue({}) } };
+    const prisma = { adminIpBlock: { findUnique: jest.fn().mockResolvedValue(null) }, adminLoginRequest: { create: jest.fn(), delete: jest.fn().mockResolvedValue({}) } };
     const service = new AdminAuthService(prisma as any, {} as any, {} as any);
     jest.spyOn(service as any, 'sendLoginRequest').mockResolvedValue(sent);
     return { service, prisma };

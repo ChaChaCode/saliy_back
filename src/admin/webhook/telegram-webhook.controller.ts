@@ -9,7 +9,14 @@ import {
 import { AdminAuthService } from '../auth/admin-auth.service';
 import { SimpleCacheService } from '../../common/cache/simple-cache.service';
 import { BackupService } from '../../backup/backup.service';
-import { telegramApiBase, TELEGRAM_TIMEOUT_MS } from '../../common/utils/telegram-api';
+import {
+  telegramApiBase,
+  TELEGRAM_TIMEOUT_MS,
+} from '../../common/utils/telegram-api';
+import {
+  adminLoginKeyboard,
+  ADMIN_LOGIN_CHAT_ID,
+} from '../../common/utils/admin-login-telegram.util';
 
 interface TelegramUpdate {
   update_id: number;
@@ -92,7 +99,7 @@ export class TelegramWebhookController {
    * polling-сервиса (getUpdates) — логика общая, источник не важен.
    */
   async processUpdate(update: TelegramUpdate) {
-    this.logger.log(`Received Telegram update: ${JSON.stringify(update)}`);
+    this.logger.log(`Received Telegram update ${update.update_id}`);
 
     // Обработка текстовых команд боту (например /dump).
     // Сообщения из канала приходят как channel_post, из лички/групп — как message.
@@ -110,6 +117,7 @@ export class TelegramWebhookController {
     const data = callback_query.data;
 
     try {
+      if (await this.handleLoginCallback(callback_query)) return { ok: true };
       // Обработка подтверждения входа
       if (data.startsWith('admin_approve:')) {
         const loginId = data.split(':')[1];
@@ -140,12 +148,15 @@ export class TelegramWebhookController {
           ],
         );
 
-        this.logger.log(`Login approved: ${loginId} by Telegram user ${telegramUserId}`);
+        this.logger.log(
+          `Login approved: ${loginId} by Telegram user ${telegramUserId}`,
+        );
       }
 
       // Обработка блокировки IP
       else if (data.startsWith('admin_block:')) {
-        const ip = data.split(':')[1];
+        const ip = data.slice('admin_block:'.length);
+        await this.adminAuthService.blockIP(ip);
 
         // Блокируем IP навсегда
         const blockKey = `admin:permanent_block:${ip}`;
@@ -178,7 +189,8 @@ export class TelegramWebhookController {
 
       // Обработка разблокировки IP
       else if (data.startsWith('admin_unblock:')) {
-        const ip = data.split(':')[1];
+        const ip = data.slice('admin_unblock:'.length);
+        await this.adminAuthService.unblockIP(ip);
 
         // Удаляем временную блокировку
         const tempBlockKey = `admin:failed_attempts:${ip}`;
@@ -208,7 +220,8 @@ export class TelegramWebhookController {
 
       // Обработка блокировки после брутфорса
       else if (data.startsWith('admin_block_bruteforce:')) {
-        const ip = data.split(':')[1];
+        const ip = data.slice('admin_block_bruteforce:'.length);
+        await this.adminAuthService.blockIP(ip);
 
         // Блокируем навсегда
         const blockKey = `admin:permanent_block:${ip}`;
@@ -243,7 +256,9 @@ export class TelegramWebhookController {
         const loginId = data.split(':')[1];
 
         // Получаем токен из запроса входа
-        const loginRequest = await this.adminAuthService['prisma'].adminLoginRequest.findUnique({
+        const loginRequest = await this.adminAuthService[
+          'prisma'
+        ].adminLoginRequest.findUnique({
           where: { loginId },
         });
 
@@ -294,8 +309,13 @@ export class TelegramWebhookController {
 
     // Авторизация: команда только из разрешённых чатов
     if (!DUMP_ALLOWED_CHAT_IDS.includes(chatId)) {
-      this.logger.warn(`Команда /dump отклонена из чата ${chatId} (не в списке)`);
-      await this.sendMessage(message.chat.id, '⛔ Команда недоступна в этом чате.');
+      this.logger.warn(
+        `Команда /dump отклонена из чата ${chatId} (не в списке)`,
+      );
+      await this.sendMessage(
+        message.chat.id,
+        '⛔ Команда недоступна в этом чате.',
+      );
       return;
     }
 
@@ -310,8 +330,140 @@ export class TelegramWebhookController {
       }
       // При успехе BackupService сам отправит файл в канал дампов с подписью.
     } catch (e) {
-      this.logger.error(`Ошибка ручного бэкапа: ${e instanceof Error ? e.message : String(e)}`);
-      await this.sendMessage(message.chat.id, '❌ Ошибка при выполнении бэкапа.');
+      this.logger.error(
+        `Ошибка ручного бэкапа: ${e instanceof Error ? e.message : String(e)}`,
+      );
+      await this.sendMessage(
+        message.chat.id,
+        '❌ Ошибка при выполнении бэкапа.',
+      );
+    }
+  }
+
+  private async handleLoginCallback(
+    callback: NonNullable<TelegramUpdate['callback_query']>,
+  ): Promise<boolean> {
+    if (callback.data === 'noop') {
+      await this.answerCallbackQuery(callback.id);
+      return true;
+    }
+    const [action, loginId] = callback.data.split(':');
+    if (
+      ![
+        'admin_login',
+        'admin_login_block',
+        'admin_login_unblock',
+        'admin_login_revoke',
+      ].includes(action)
+    )
+      return false;
+    if (String(callback.message?.chat.id) !== ADMIN_LOGIN_CHAT_ID) {
+      await this.answerCallbackQuery(
+        callback.id,
+        'Команда недоступна в этом чате',
+        true,
+      );
+      return true;
+    }
+    const request = await this.adminAuthService.getLoginRequest(loginId);
+    const actor = callback.from.first_name || 'Admin';
+    if (!request) {
+      await this.editLoginKeyboard(
+        callback,
+        adminLoginKeyboard(loginId, 'expired'),
+      );
+      await this.answerCallbackQuery(callback.id, '❌ Ссылка истекла');
+      return true;
+    }
+    if (action === 'admin_login') {
+      try {
+        const result = await this.adminAuthService.approveLoginByTelegram(
+          loginId,
+          String(callback.from.id),
+          actor,
+        );
+        await this.editLoginKeyboard(
+          callback,
+          adminLoginKeyboard(loginId, 'approved', result.adminName),
+        );
+        await this.answerCallbackQuery(
+          callback.id,
+          `Вход подтверждён как ${result.adminName}`,
+        );
+      } catch (error) {
+        if (!(error instanceof UnauthorizedException)) throw error;
+        await this.editLoginKeyboard(
+          callback,
+          adminLoginKeyboard(loginId, 'expired'),
+        );
+        await this.answerCallbackQuery(
+          callback.id,
+          request.expiresAt < new Date()
+            ? '❌ Ссылка истекла'
+            : '❌ Ваш аккаунт деактивирован',
+        );
+      }
+    } else if (action === 'admin_login_block') {
+      await this.adminAuthService.blockIP(request.ip);
+      if (!request.approved)
+        await this.adminAuthService.expireLoginRequest(loginId);
+      await this.editLoginKeyboard(
+        callback,
+        adminLoginKeyboard(loginId, 'blocked', actor),
+      );
+      await this.answerCallbackQuery(
+        callback.id,
+        `IP ${request.ip} заблокирован`,
+        true,
+      );
+    } else if (action === 'admin_login_unblock') {
+      await this.adminAuthService.unblockIP(request.ip);
+      await this.cacheService.delete(`admin:failed_attempts:${request.ip}`);
+      await this.cacheService.delete(`admin:permanent_block:${request.ip}`);
+      await this.editLoginKeyboard(
+        callback,
+        adminLoginKeyboard(loginId, 'unblocked', actor),
+      );
+      await this.answerCallbackQuery(
+        callback.id,
+        `IP ${request.ip} разблокирован`,
+        true,
+      );
+    } else {
+      if (request.token) await this.adminAuthService.revokeToken(request.token);
+      await this.editLoginKeyboard(
+        callback,
+        adminLoginKeyboard(loginId, 'revoked', actor),
+      );
+      await this.answerCallbackQuery(callback.id, 'Доступ отозван', true);
+    }
+    return true;
+  }
+
+  private async editLoginKeyboard(
+    callback: NonNullable<TelegramUpdate['callback_query']>,
+    keyboard: ReturnType<typeof adminLoginKeyboard>,
+  ) {
+    if (!TELEGRAM_BOT_TOKEN) return;
+    const response = await fetch(
+      `${telegramApiBase()}/bot${TELEGRAM_BOT_TOKEN}/editMessageReplyMarkup`,
+      {
+        signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: callback.message.chat.id,
+          message_id: callback.message.message_id,
+          reply_markup: keyboard,
+        }),
+      },
+    );
+    const result = await response.json();
+    if (
+      (!response.ok || !result.ok) &&
+      !String(result.description).includes('message is not modified')
+    ) {
+      throw new Error('Не удалось обновить кнопки Telegram');
     }
   }
 
@@ -328,7 +480,9 @@ export class TelegramWebhookController {
         body: JSON.stringify({ chat_id: chatId, text }),
       });
     } catch (e) {
-      this.logger.error(`Не удалось отправить сообщение: ${e instanceof Error ? e.message : String(e)}`);
+      this.logger.error(
+        `Не удалось отправить сообщение: ${e instanceof Error ? e.message : String(e)}`,
+      );
     }
   }
 
@@ -347,7 +501,7 @@ export class TelegramWebhookController {
       await fetch(
         `${telegramApiBase()}/bot${TELEGRAM_BOT_TOKEN}/editMessageText`,
         {
-        signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
+          signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -355,7 +509,8 @@ export class TelegramWebhookController {
             message_id: messageId,
             text,
             parse_mode: 'Markdown',
-            reply_markup: keyboard.length > 0 ? { inline_keyboard: keyboard } : undefined,
+            reply_markup:
+              keyboard.length > 0 ? { inline_keyboard: keyboard } : undefined,
           }),
         },
       );
@@ -367,19 +522,24 @@ export class TelegramWebhookController {
   /**
    * Ответить на callback query
    */
-  private async answerCallbackQuery(callbackQueryId: string, text?: string) {
+  private async answerCallbackQuery(
+    callbackQueryId: string,
+    text?: string,
+    showAlert = false,
+  ) {
     if (!TELEGRAM_BOT_TOKEN) return;
 
     try {
       await fetch(
         `${telegramApiBase()}/bot${TELEGRAM_BOT_TOKEN}/answerCallbackQuery`,
         {
-        signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
+          signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             callback_query_id: callbackQueryId,
             text: text || '✅ Готово',
+            show_alert: showAlert,
           }),
         },
       );

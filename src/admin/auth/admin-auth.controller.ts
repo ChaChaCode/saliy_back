@@ -13,9 +13,10 @@ import type { Request, Response } from 'express';
 import { AdminAuthService } from './admin-auth.service';
 import { AdminGuard } from '../../common/guards/admin.guard';
 import { authCookieOptions } from '../../common/utils/cookie.util';
+import { ADMIN_SESSION_WINDOW_MS } from '../../common/utils/admin-session.util';
 
 const ADMIN_COOKIE_NAME = 'adminToken';
-const ADMIN_COOKIE_MAX_AGE = 24 * 60 * 60 * 1000; // 24 часа
+const ADMIN_COOKIE_MAX_AGE = ADMIN_SESSION_WINDOW_MS;
 
 @Controller('admin/auth')
 export class AdminAuthController {
@@ -63,7 +64,7 @@ export class AdminAuthController {
    * Требует авторизацию
    */
   @Post('refresh')
-  @UseGuards(AdminGuard)
+  @Throttle({ default: { limit: 30, ttl: 60000 } })
   async refreshToken(
     @Req() request: Request,
     @Res({ passthrough: true }) res: Response,
@@ -80,7 +81,6 @@ export class AdminAuthController {
    */
   @Post('logout')
   @HttpCode(200)
-  @UseGuards(AdminGuard)
   async logout(
     @Req() request: Request,
     @Res({ passthrough: true }) res: Response,

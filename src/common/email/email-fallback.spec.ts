@@ -71,4 +71,17 @@ describe('Почта: основной и запасной ящик', () => {
     await t.service.sendRaw('ok@b.c', 'Тема', '<p>x</p>');
     expect(t.main.sendMail).toHaveBeenCalledTimes(2);
   });
+
+  it('подтверждение заказа сообщает об ошибке, если оба ящика отклонили письмо', async () => {
+    const t = setup();
+    t.main.sendMail.mockRejectedValue(new Error('SMTP unavailable'));
+    t.reserve.sendMail.mockRejectedValue(new Error('SMTP unavailable'));
+    await expect(t.service.sendOrderConfirmation('a@b.c', {
+      orderNumber: 'SALIY1', firstName: 'Test', lastName: 'Buyer',
+      items: [{ name: 'Puffer', size: 'L', quantity: 1, price: 17900 }],
+      originalSubtotal: 17900, subtotal: 17900, discountAmount: 0,
+      deliveryPrice: 295, total: 18195, paymentMethod: 'CARD_ONLINE',
+    })).resolves.toBe(false);
+    expect(t.reserve.sendMail).toHaveBeenCalledTimes(1);
+  });
 });

@@ -13,6 +13,8 @@ import { DeliveryService } from '../../delivery/delivery.service';
 import { OrdersService } from '../../orders/orders.service';
 import { pickMainImage } from '../../common/utils/product-image.util';
 import { paymentMethodLabel } from '../../common/utils/payment-label';
+import { normalizePhoneE164, requirePhoneE164 } from '../../common/utils/phone.util';
+import { createOrdersXlsx, formatExportMoscowDate, exportOrderStatus } from './orders-export.util';
 import {
   changeReservedQuantity,
   lockProducts,
@@ -49,40 +51,109 @@ export class AdminOrdersService {
     return this.deliveryService.refreshCdekStatusForOrder(orderNumber);
   }
 
+  async syncCdekItems(orderNumber: string) {
+    const order = await this.prisma.order.findUnique({ where: { orderNumber }, include: { items: true } });
+    if (!order) throw new NotFoundException(`Заказ ${orderNumber} не найден`);
+    if (!order.isPaid || order.inventoryReleased || !['CONFIRMED', 'PROCESSING'].includes(order.status)) {
+      throw new BadRequestException('Изменение накладной доступно только для оплаченного действующего заказа');
+    }
+    try {
+      await this.deliveryService.updateCdekOrderItems(order);
+      const check = await this.deliveryService.verifyDispatch(order, true);
+      if (!check.allowed) throw new Error(check.reason);
+      return { ...order, cdekDispatch: check };
+    } catch (error: any) {
+      throw new BadRequestException(error.message || 'Не удалось обновить состав в СДЭК');
+    }
+  }
+
+  async refreshPayment(orderNumber: string) {
+    return this.ordersService.refreshOrderPayment(orderNumber);
+  }
+
+  async resendReceipt(orderNumber: string) {
+    return this.ordersService.resendPaidOrderReceipt(orderNumber);
+  }
+
   /**
    * Создать накладную CDEK для существующего заказа (ручной/разовый вызов из админки).
    * Для заказов, оплаченных до автосоздания, или если накладная не создалась.
    */
   async createCdekInvoice(orderNumber: string) {
-    const order = await this.prisma.order.findUnique({
-      where: { orderNumber },
-      include: { items: true },
+    const order = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM orders WHERE order_number = ${orderNumber} FOR UPDATE`;
+      const current = await tx.order.findUnique({
+        where: { orderNumber },
+        include: { items: true },
+      });
+      if (!current) {
+        throw new NotFoundException(`Заказ ${orderNumber} не найден`);
+      }
+      if (
+        !current.isPaid ||
+        [
+          OrderStatus.CANCELLED,
+          OrderStatus.REFUNDED,
+          OrderStatus.PAYMENT_FAILED,
+        ].includes(current.status as any)
+      ) {
+        throw new BadRequestException(
+          'Заказ должен быть оплачен и не должен быть отменён или возвращён',
+        );
+      }
+      if (current.deliveryType !== 'CDEK_PICKUP') {
+        throw new BadRequestException('У заказа не CDEK-доставка');
+      }
+      if (current.cdekUuid) {
+        throw new BadRequestException('Накладная CDEK уже создана');
+      }
+      if (!current.cdekCityCode) {
+        throw new BadRequestException('У заказа нет кода города CDEK');
+      }
+
+      if (current.inventoryReleased) {
+        if (
+          ![OrderStatus.CONFIRMED, OrderStatus.PROCESSING].includes(
+            current.status as any,
+          ) ||
+          this.deliveryService.isCdekShipped(current.cdekStatus)
+        ) {
+          throw new BadRequestException(
+            'Нельзя восстановить резерв для заказа в этом статусе',
+          );
+        }
+        // The order lock prevents two retries from reserving the same items twice.
+        // Keep this transaction separate from CDEK: if CDEK fails, the paid order
+        // retains its reservation and the next attempt only retries the invoice.
+        await lockProducts(
+          tx,
+          current.items.flatMap((item) =>
+            item.productId == null ? [] : [item.productId],
+          ),
+        );
+        for (const item of current.items) {
+          if (item.productId == null) {
+            throw new BadRequestException(
+              `Товар «${item.name}» удалён — резерв восстановить нельзя`,
+            );
+          }
+          await changeReservedQuantity(tx, {
+            ...item,
+            productId: item.productId,
+            size: item.size ?? '',
+          });
+        }
+        await tx.order.update({
+          where: { orderNumber },
+          data: {
+            inventoryReleased: false,
+            status: OrderStatus.CONFIRMED,
+            cancelReason: null,
+          },
+        });
+      }
+      return { ...current, cdekCityCode: current.cdekCityCode };
     });
-    if (!order) {
-      throw new NotFoundException(`Заказ ${orderNumber} не найден`);
-    }
-    if (
-      !order.isPaid ||
-      order.inventoryReleased ||
-      [
-        OrderStatus.CANCELLED,
-        OrderStatus.REFUNDED,
-        OrderStatus.PAYMENT_FAILED,
-      ].includes(order.status as any)
-    ) {
-      throw new BadRequestException(
-        'Заказ должен быть оплачен и все предзаказы должны быть готовы к отправке',
-      );
-    }
-    if (order.deliveryType !== 'CDEK_PICKUP') {
-      throw new BadRequestException('У заказа не CDEK-доставка');
-    }
-    if (order.cdekUuid) {
-      throw new BadRequestException('Накладная CDEK уже создана');
-    }
-    if (!order.cdekCityCode) {
-      throw new BadRequestException('У заказа нет кода города CDEK');
-    }
 
     const result = await this.deliveryService.createCdekOrder({
       orderNumber: order.orderNumber,
@@ -128,6 +199,9 @@ export class AdminOrdersService {
   async recreateCdekInvoice(orderNumber: string) {
     const order = await this.prisma.order.findUnique({ where: { orderNumber } });
     if (!order) throw new NotFoundException(`Заказ ${orderNumber} не найден`);
+    if (!order.isPaid || order.inventoryReleased || ![OrderStatus.CONFIRMED, OrderStatus.PROCESSING].includes(order.status as any)) {
+      throw new BadRequestException('Пересоздание доступно только для оплаченного действующего заказа с резервом');
+    }
     if (order.deliveryType !== 'CDEK_PICKUP') {
       throw new BadRequestException('У заказа не CDEK-доставка');
     }
@@ -139,11 +213,7 @@ export class AdminOrdersService {
 
     // Удаляем старую накладную в CDEK (если была) и обнуляем CDEK-поля
     if (order.cdekUuid) {
-      try {
-        await this.deliveryService.deleteCdekOrder(order.cdekUuid);
-      } catch {
-        // CDEK мог уже не дать удалить — старая отбракуется как INVALID
-      }
+      await this.deliveryService.deleteCdekOrder(order.cdekUuid);
       await this.prisma.order.update({
         where: { orderNumber },
         data: {
@@ -151,9 +221,6 @@ export class AdminOrdersService {
           cdekStatusName: null, cdekStatusDate: null,
         },
       });
-      // CDEK удаляет асинхронно — даём время освободить номер заказа, иначе
-      // новая накладная с тем же number попадёт в INVALID («уже существует»).
-      await new Promise((r) => setTimeout(r, 4000));
     }
     // Создаём новую (подхватит размер в названии из актуального кода)
     return this.createCdekInvoice(orderNumber);
@@ -247,7 +314,15 @@ export class AdminOrdersService {
         'Накладная CDEK ещё не создана для этого заказа',
       );
     }
-    return this.deliveryService.getCdekWaybillPdf(order.cdekUuid);
+    const pdf = await this.deliveryService.getCdekWaybillPdf(order.cdekUuid);
+    const current = await this.prisma.order.findUnique({
+      where: { orderNumber },
+      select: { cdekUuid: true },
+    });
+    if (current?.cdekUuid !== order.cdekUuid) {
+      throw new BadRequestException('Накладная изменилась во время подготовки PDF. Повторите скачивание');
+    }
+    return pdf;
   }
 
   /**
@@ -361,7 +436,12 @@ export class AdminOrdersService {
       throw new NotFoundException(`Заказ ${orderNumber} не найден`);
     }
 
-    return this.formatOrder(order);
+    let cdekDispatch = await this.deliveryService.verifyDispatch(order);
+    if (cdekDispatch.carrierStatus === undefined && cdekDispatch.checkedAt !== null) {
+      // The detail page needs a carrier status even before the background check runs.
+      cdekDispatch = await this.deliveryService.verifyDispatch(order, true);
+    }
+    return { ...this.formatOrder(order), cdekDispatch };
   }
 
   /**
@@ -513,6 +593,10 @@ export class AdminOrdersService {
    * только логируем. В ответе вернём флаг cdekSyncError если CDEK не принял.
    */
   async updateOrder(orderNumber: string, data: Prisma.OrderUpdateInput) {
+    if (data.phone !== undefined) {
+      const phone = typeof data.phone === 'string' ? data.phone : data.phone?.set;
+      data = { ...data, phone: requirePhoneE164(phone) };
+    }
     const order = await this.prisma.order.findUnique({
       where: { orderNumber },
     });
@@ -622,7 +706,6 @@ export class AdminOrdersService {
         price: number;
         discount: number;
         isPreorder: boolean;
-        preorderReady: boolean;
       }> = [];
       let subtotal = 0;
 
@@ -642,11 +725,9 @@ export class AdminOrdersService {
         const snapshot = old?.isPreorder
           ? {
               isPreorder: true,
-              preorderReady: old.preorderReady,
             }
           : {
               isPreorder: availability.isPreorder,
-              preorderReady: false,
             };
         await changeReservedQuantity(tx, { ...it, ...snapshot });
 
@@ -694,32 +775,17 @@ export class AdminOrdersService {
       `Состав заказа ${orderNumber} изменён: позиций ${updated.items.length}, total ${updated.total}`,
     );
 
-    // Авто-пересоздание накладной CDEK: старая (с прежним составом) больше не
-    // актуальна. Удаляем её в CDEK, обнуляем CDEK-поля и создаём новую.
-    // Делаем только если накладная была и посылка ещё не уехала.
-    if (order.cdekUuid && !this.deliveryService.isCdekShipped(order.cdekStatus)) {
+    // Keep the existing invoice and track. A mismatch blocks printing until
+    // CDEK confirms the new composition; retries only repeat UPDATE.
+    if (order.cdekUuid) {
       try {
-        await this.deliveryService.deleteCdekOrder(order.cdekUuid);
-      } catch {
-        // CDEK мог уже не дать удалить — не критично, старая отбракуется как INVALID
-      }
-      await this.prisma.order.update({
-        where: { id: order.id },
-        data: {
-          cdekUuid: null,
-          cdekNumber: null,
-          cdekStatus: null,
-          cdekStatusName: null,
-          cdekStatusDate: null,
-        },
-      });
-      try {
-        await this.createCdekInvoice(orderNumber);
-        this.logger.log(`Накладная CDEK пересоздана для ${orderNumber} после смены состава`);
+        await this.deliveryService.updateCdekOrderItems(updated);
+        const check = await this.deliveryService.verifyDispatch(updated, true);
+        if (!check.allowed) throw new Error(check.reason);
+        this.logger.log(`Состав накладной CDEK обновлён для ${orderNumber}; трек сохранён`);
       } catch (error: any) {
-        this.logger.error(
-          `Не удалось пересоздать накладную CDEK для ${orderNumber}: ${error.message} — создать вручную`,
-        );
+        this.logger.warn(`Состав ${orderNumber} сохранён, синхронизация СДЭК не подтверждена: ${error.message}`);
+        return { ...updated, cdekSyncError: `Состав заказа сохранён, но изменение накладной СДЭК не подтверждено: ${error.message}. Трек сохранён. Проверьте накладную перед печатью` };
       }
     }
 
@@ -960,16 +1026,17 @@ export class AdminOrdersService {
   /**
    * Экспорт заказов в CSV
    */
-  async exportToCsv(params: FindAllParams): Promise<string> {
+  private async getExportData(params: FindAllParams, readyOnly: boolean) {
     const { orders } = await this.findAll({ ...params, limit: 10000, page: 1 });
 
     const header = [
       'Номер заказа',
       'Дата',
+      'Время (МСК)',
       'Клиент',
       'Email',
       'Телефон',
-      'Статус',
+      'Статус заказа',
       'Оплачен',
       'Товаров',
       'Сумма',
@@ -977,19 +1044,27 @@ export class AdminOrdersService {
       'Способ оплаты',
       'Доставка',
       'Промокод',
-    ].join(';');
+      'К печати СДЭК', 'Актуальный трек СДЭК', 'Комментарий', 'Дата проверки СДЭК', 'Время проверки СДЭК (МСК)',
+      'Трек в заказе', 'Состав', 'ПВЗ',
+      'Статус СДЭК', 'Дата статуса СДЭК', 'Время статуса СДЭК (МСК)',
+      'Исходный телефон для проверки', 'Проверка телефона',
+    ];
 
-    const rows = orders.map((o: any) => {
+    const rows: Array<Array<string | number>> = [];
+    for (const o of orders as any[]) {
+      const check = await this.deliveryService.verifyDispatch(o);
+      if (readyOnly && !check.allowed) continue;
       const customer = `${o.firstName} ${o.lastName}`.replace(/;/g, ',');
       const items = o.items?.length || 0;
       const promo = o.promoCode?.code || '';
-      return [
+      const phone = normalizePhoneE164(o.phone);
+      rows.push([
         o.orderNumber,
-        new Date(o.createdAt).toISOString(),
+        ...formatExportMoscowDate(o.createdAt),
         customer,
         o.email,
-        o.phone,
-        o.status,
+        phone.number || '',
+        exportOrderStatus(o.status),
         o.isPaid ? 'да' : 'нет',
         items,
         o.total,
@@ -997,10 +1072,25 @@ export class AdminOrdersService {
         paymentMethodLabel(o.paymentMethod, o.paymentMethodDetail),
         o.deliveryType,
         promo,
-      ].join(';');
-    });
+        check.allowed ? 'ДА' : 'НЕТ', check.allowed ? check.cdekNumber : '', check.reason, ...formatExportMoscowDate(check.checkedAt),
+        o.cdekNumber || '', o.items.map(i => `${i.name} (${i.size || ''}) × ${i.quantity}`).join(', '), o.pickupPoint || '',
+        o.cdekStatusName || o.cdekStatus || '', ...formatExportMoscowDate(o.cdekStatusDate),
+        phone.number ? '' : o.phone || '', phone.reason,
+      ]);
+    }
 
-    return '\uFEFF' + [header, ...rows].join('\n');
+    return { header, rows };
+  }
+
+  async exportToCsv(params: FindAllParams, readyOnly = false): Promise<string> {
+    const { header, rows } = await this.getExportData(params, readyOnly);
+    const lines = rows.map(row => row.map(value => `"${String(value ?? '').replace(/"/g, '""')}"`).join(';'));
+    return '\uFEFF' + [header.join(';'), ...lines].join('\n');
+  }
+
+  async exportToXlsx(params: FindAllParams, readyOnly = false): Promise<Buffer> {
+    const { header, rows } = await this.getExportData(params, readyOnly);
+    return createOrdersXlsx(header, rows, readyOnly);
   }
 
   /**
@@ -1061,7 +1151,6 @@ export class AdminOrdersService {
         price: item.price,
         discount: item.discount,
         isPreorder: item.isPreorder,
-        preorderReady: item.preorderReady,
         finalPrice,
         totalPrice: finalPrice * item.quantity,
         imageUrl,

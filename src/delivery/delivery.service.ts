@@ -10,6 +10,7 @@ import { firstValueFrom } from 'rxjs';
 import * as countries from 'i18n-iso-countries';
 import { OrderStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { assessDispatch, canRecreateCdekWaybill, dispatchFingerprint, dispatchExclusionReason, cdekDispatchReason, latestCdekStatus } from './cdek-dispatch.util';
 import {
   cdekCountries,
   deliveryTypesFor,
@@ -18,6 +19,108 @@ import {
 
 @Injectable()
 export class DeliveryService {
+  async verifyDispatch(order: any, fresh = false) {
+    let fingerprint = dispatchFingerprint(order);
+    const key = `cdek_dispatch:${order.orderNumber}`;
+    const denied = (reason: string) => ({
+      allowed: false,
+      reason,
+      cdekNumber: null as string | null,
+      checkedAt: new Date().toISOString(),
+      fingerprint,
+      carrierStatus: this.describeCdekWaybill(order.cdekStatus, order.cdekStatusName),
+    });
+    const excluded = dispatchExclusionReason(order);
+    if (excluded) return { ...denied(excluded), checkedAt: null };
+    if (!fresh) {
+      const cache = await this.prisma.setting.findUnique({ where: { key } });
+      if (cache) {
+        try {
+          const value = JSON.parse(cache.value);
+          if (value.fingerprint === fingerprint && Date.now() - Date.parse(value.checkedAt) < 20 * 60000) {
+            if (!value.allowed && value.reason === 'Накладная не в статусе CREATED' && order.cdekStatus) {
+              return { ...value, reason: cdekDispatchReason({code: order.cdekStatus, name: order.cdekStatusName}) || value.reason };
+            }
+            return value;
+          }
+        } catch { /* Recheck invalid cache. */ }
+      }
+      return { ...denied('Проверка СДЭК ожидается или устарела; повторите выгрузку через несколько минут'), carrierStatus: undefined };
+    }
+    let result = denied('Не удалось сверить накладную в СДЭК');
+    try {
+      const remote = await this.cdekRequest<any>('GET', `/orders/${order.cdekUuid}`);
+      const entity = remote.entity;
+      if (entity?.uuid === order.cdekUuid && entity.number === order.orderNumber &&
+        entity.cdek_number && (!order.cdekNumber || String(entity.cdek_number) === order.cdekNumber)) {
+        const status = latestCdekStatus(entity.statuses);
+        if (status?.code) result.carrierStatus = this.describeCdekWaybill(status.code, status.name);
+      }
+      await this.reconcilePickupAlias(order, remote);
+      fingerprint = dispatchFingerprint(order);
+      const reason = assessDispatch(order, remote);
+      result = { ...result, fingerprint, allowed: !reason, reason: reason || 'Сверено с СДЭК', cdekNumber: reason ? null : String(remote.entity.cdek_number) };
+    } catch { /* Failed verification never permits printing. */ }
+    await this.prisma.setting.upsert({ where: { key }, create: { key, value: JSON.stringify(result) }, update: { value: JSON.stringify(result) } });
+    return result;
+  }
+
+  private describeCdekWaybill(code: string | null, name?: string | null) {
+    if (!code) return null;
+
+    const atSenderWarehouse = ['RECEIVED_AT_SHIPMENT_WAREHOUSE', 'READY_FOR_SHIPMENT_IN_SENDER_CITY'].includes(code);
+    return {
+      name: (atSenderWarehouse && cdekDispatchReason({ code })) || this.cdekStatusNames[code] || name || code,
+      handedOver: atSenderWarehouse || this.isCdekShipped(code),
+      canRecreate: canRecreateCdekWaybill(code),
+    };
+  }
+
+  private async reconcilePickupAlias(order: any, remote: any): Promise<void> {
+    const entity = remote.entity;
+    if (order.deliveryType !== 'CDEK_PICKUP' || !order.pickupPoint || !entity?.delivery_point ||
+      order.pickupPoint === entity.delivery_point || !entity.cdek_number || entity.uuid !== order.cdekUuid || entity.number !== order.orderNumber) return;
+    const oldPoints = await this.cdekRequest<any[]>('GET', `/deliverypoints?code=${encodeURIComponent(order.pickupPoint)}`);
+    const oldPoint = oldPoints.find(p => p.code === order.pickupPoint);
+    if (oldPoint?.status !== 'CLOSED') return;
+    const newPoints = await this.cdekRequest<any[]>('GET', `/deliverypoints?code=${encodeURIComponent(entity.delivery_point)}`);
+    const newPoint = newPoints.find(p => p.code === entity.delivery_point);
+    const normalize = (address: string) => address.normalize('NFKC').toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ').trim();
+    if (oldPoint?.status !== 'CLOSED' || newPoint?.status !== 'ACTIVE' ||
+      !oldPoint.location?.address || !newPoint.location?.address ||
+      normalize(oldPoint.location.address) !== normalize(newPoint.location.address) ||
+      !oldPoint.location.city_code || oldPoint.location.city_code !== newPoint.location.city_code ||
+      oldPoint.location.country_code !== newPoint.location.country_code ||
+      (order.cdekCityCode && order.cdekCityCode !== newPoint.location.city_code)) return;
+    const previousCode = order.pickupPoint;
+    const changed = await this.prisma.order.updateMany({
+      where: { id: order.id, cdekUuid: order.cdekUuid, pickupPoint: previousCode, updatedAt: order.updatedAt },
+      data: { pickupPoint: newPoint.code, ...(order.cdekNumber ? {} : { cdekNumber: String(entity.cdek_number) }) },
+    });
+    if (!changed.count) throw new Error('Заказ изменился во время проверки ПВЗ');
+    const current = await this.prisma.order.findUnique({ where: { id: order.id }, include: { items: true } });
+    if (!current) throw new Error('Заказ не найден после обновления ПВЗ');
+    Object.assign(order, current);
+    this.logger.log(`СДЭК заменил код ПВЗ ${previousCode} на ${newPoint.code} по тому же адресу для ${order.orderNumber}`);
+  }
+
+  @Cron(CronExpression.EVERY_MINUTE, { name: 'reconcile-cdek-dispatch', waitForCompletion: true })
+  async reconcileDispatch() {
+    const cancelled = await this.prisma.order.findMany({ where: { status: { in: ['CANCELLED', 'REFUNDED'] }, cdekUuid: { not: null } }, take: 20 });
+    for (const order of cancelled) {
+      try {
+        const remote = await this.cdekRequest<any>('GET', `/orders/${order.cdekUuid}`);
+        if (!['CREATED', 'REMOVED', 'INVALID'].includes(remote.entity?.statuses?.[0]?.code)) continue;
+        await this.deleteCdekOrder(order.cdekUuid!);
+        await this.prisma.order.updateMany({ where: { id: order.id, cdekUuid: order.cdekUuid, status: { in: ['CANCELLED', 'REFUNDED'] } }, data: { cdekUuid: null, cdekNumber: null, cdekStatus: 'REMOVED', cdekStatusName: 'Удалён' } });
+      } catch (error: any) { this.logger.warn(`Удаление накладной ${order.orderNumber} не подтверждено: ${error.message}`); }
+    }
+    const orders = await this.prisma.order.findMany({ where: { status: { in: ['CONFIRMED', 'PROCESSING'] }, isPaid: true, inventoryReleased: false, cdekUuid: { not: null } }, include: { items: true } });
+    const records = await this.prisma.setting.findMany({ where: { key: { startsWith: 'cdek_dispatch:' } } });
+    const dates = new Map(records.map(r => { try { return [r.key, Date.parse(JSON.parse(r.value).checkedAt) || 0] as const; } catch { return [r.key, 0] as const; } }));
+    orders.sort((a,b) => (dates.get(`cdek_dispatch:${a.orderNumber}`) || 0) - (dates.get(`cdek_dispatch:${b.orderNumber}`) || 0));
+    for (const order of orders.slice(0, 50)) await this.verifyDispatch(order, true);
+  }
   private readonly logger = new Logger(DeliveryService.name);
   private cdekToken: string | null = null;
   private cdekTokenExpiresAt: number = 0;
@@ -620,6 +723,11 @@ export class DeliveryService {
 
       const response = await this.cdekRequest<any>('POST', '/orders', requestBody);
 
+      const createErrors = response.requests?.flatMap(r => r.errors || []) || [];
+      if (createErrors.length || response.requests?.some(r => r.type === 'CREATE' && r.state === 'INVALID')) {
+        throw new Error(createErrors.map(e => e.message || e.code).join('; ') || 'СДЭК отклонил создание накладной');
+      }
+
       this.logger.log(`CDEK order response: ${JSON.stringify(response)}`);
 
       // CDEK возвращает entity.uuid
@@ -675,7 +783,26 @@ export class DeliveryService {
    */
   async deleteCdekOrder(uuid: string): Promise<void> {
     try {
-      await this.cdekRequest<any>('DELETE', `/orders/${uuid}`);
+      const current = await this.cdekRequest<any>('GET', `/orders/${uuid}`);
+      const status = latestCdekStatus(current.entity?.statuses);
+      if (status?.code === 'REMOVED') return;
+      if (!canRecreateCdekWaybill(status?.code)) {
+        throw new Error(cdekDispatchReason(status) || 'СДЭК не подтвердил возможность удалить накладную');
+      }
+      const deleted = await this.cdekRequest<any>('DELETE', `/orders/${uuid}`);
+      for (let attempt = 0; attempt < 20; attempt++) {
+        const response = attempt === 0 ? deleted : await this.cdekRequest<any>('GET', `/orders/${uuid}`).catch(error => {
+          const errors = error.response?.data?.requests?.flatMap(r => r.errors || []) || [];
+          if (errors.some(e => /entity_not_found|order_not_found/i.test(e.code))) return { removed: true };
+          throw error;
+        });
+        if (response.removed || latestCdekStatus(response.entity?.statuses)?.code === 'REMOVED' ||
+          response.requests?.some(r => r.type === 'DELETE' && r.state === 'SUCCESSFUL')) break;
+        const errors = response.requests?.flatMap(r => r.errors || []) || [];
+        if (errors.length) throw new Error(errors.map(e => e.message || e.code).join('; '));
+        if (attempt === 19) throw new Error('СДЭК ещё не подтвердил удаление накладной. Повторите позже');
+        await new Promise(resolve => setTimeout(resolve, 500));
+      }
       this.logger.log(`CDEK заказ удалён: ${uuid}`);
     } catch (error: any) {
       this.logger.warn(`Не удалось удалить заказ CDEK ${uuid}: ${error.message}`);
@@ -684,7 +811,7 @@ export class DeliveryService {
   }
 
   /**
-   * Обновить заказ в CDEK (PATCH /v2/orders/{uuid}).
+   * Обновить заказ в CDEK (PATCH /v2/orders).
    * CDEK разрешает менять данные только пока посылка не уехала со склада отправителя.
    * Если CDEK откажет (посылка уже в пути) — кидаем исключение, вызывающий сам решит что делать.
    */
@@ -740,8 +867,7 @@ export class DeliveryService {
     }
 
     try {
-      this.logger.log(`Updating CDEK order ${uuid}: ${JSON.stringify(body)}`);
-      await this.cdekRequest<any>('PATCH', '/orders', body);
+      await this.applyCdekUpdate(uuid, body);
       this.logger.log(`CDEK order updated: ${uuid}`);
     } catch (error: any) {
       const apiResponse = error.response?.data;
@@ -751,9 +877,69 @@ export class DeliveryService {
       );
       throw new Error(
         apiResponse?.requests?.[0]?.errors?.[0]?.message ||
-          'CDEK update failed',
+          error.message || 'CDEK update failed',
       );
     }
+  }
+
+  private async applyCdekUpdate(uuid: string, body: any, previousRequestIds: string[] = []): Promise<void> {
+    let response = await this.cdekRequest<any>('PATCH', '/orders', body);
+    const submitted = response.requests?.find(r => r.type === 'UPDATE' && !previousRequestIds.includes(r.request_uuid));
+    if (!submitted) throw new Error('СДЭК не подтвердил приём запроса изменения');
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const request = attempt === 0 ? submitted : response.requests?.find(r =>
+        r.type === 'UPDATE' && submitted.request_uuid && r.request_uuid === submitted.request_uuid);
+      if (request?.errors?.length || request?.state === 'INVALID') {
+        throw new Error(request.errors?.map(e => e.message || e.code).join('; ') || 'СДЭК отклонил изменение');
+      }
+      if (request?.state === 'SUCCESSFUL') return;
+      if (attempt === 19) break;
+      await new Promise(resolve => setTimeout(resolve, 500));
+      response = await this.cdekRequest<any>('GET', `/orders/${uuid}`);
+    }
+    throw new Error('СДЭК ещё не подтвердил изменение. Проверьте накладную перед печатью');
+  }
+
+  async updateCdekOrderItems(order: {
+    orderNumber: string; cdekUuid: string | null; cdekNumber: string | null;
+    items: Array<{ name: string; size: string | null; productId: number | null; quantity: number; price: number }>;
+  }): Promise<void> {
+    if (!order.cdekUuid) throw new Error('У заказа нет накладной СДЭК');
+    const remote = await this.cdekRequest<any>('GET', `/orders/${order.cdekUuid}`);
+    const entity = remote.entity;
+    if (entity?.uuid !== order.cdekUuid || entity.number !== order.orderNumber ||
+      (order.cdekNumber && String(entity.cdek_number) !== order.cdekNumber)) {
+      throw new Error('СДЭК вернул другую накладную; изменение остановлено');
+    }
+    if (latestCdekStatus(entity.statuses)?.code !== 'CREATED') throw new Error('Менять состав можно только до передачи посылки в СДЭК');
+    if (entity.packages?.length !== 1 || !entity.packages[0].package_id) {
+      throw new Error('Не удалось однозначно определить упаковку СДЭК для изменения состава');
+    }
+    if (remote.requests?.some(r => r.type === 'DELETE' || ['ACCEPTED', 'WAITING'].includes(r.state))) {
+      throw new Error('СДЭК ещё выполняет другую операцию с накладной. Повторите сохранение позже');
+    }
+    const existing = entity.packages[0];
+    const items = order.items.map(item => {
+      const sku = item.productId != null ? String(item.productId) : item.name;
+      const previous = existing.items?.find(i => i.ware_key === sku);
+      return {
+        ...previous,
+        name: item.size ? `${item.name} (${item.size})` : item.name,
+        ware_key: sku, amount: item.quantity, cost: item.price,
+        payment: { value: 0 }, weight: previous?.weight || 200,
+      };
+    });
+    const previousWeight = (existing.items || []).reduce((sum, i) => sum + (i.weight || 200) * i.amount, 0);
+    const itemsWeight = items.reduce((sum, i) => sum + i.weight * i.amount, 0);
+    await this.applyCdekUpdate(order.cdekUuid, {
+      uuid: order.cdekUuid, type: entity.type || 1, recipient: entity.recipient,
+      packages: [{
+        package_id: existing.package_id, number: existing.number,
+        weight: Math.max(1, existing.weight - previousWeight + itemsWeight),
+        length: existing.length, width: existing.width, height: existing.height,
+        comment: existing.comment, items,
+      }],
+    }, (remote.requests || []).map(r => r.request_uuid).filter(Boolean));
   }
 
   /**
@@ -1001,12 +1187,7 @@ export class DeliveryService {
 
     // CDEK возвращает историю в `entity.statuses` от новых к старым, но порядок
     // не документирован — берём статус с самой поздней датой, а не по позиции.
-    const statuses: any[] = cdekOrder?.entity?.statuses || [];
-    const latest = statuses.reduce<any>(
-      (acc, s) =>
-        !acc || Date.parse(s?.date_time) > Date.parse(acc?.date_time) ? s : acc,
-      undefined,
-    );
+    const latest = latestCdekStatus(cdekOrder?.entity?.statuses);
     const cdekStatusCode: string | undefined = latest?.code;
     const cdekStatusName =
       (cdekStatusCode && this.cdekStatusNames[cdekStatusCode]) ||

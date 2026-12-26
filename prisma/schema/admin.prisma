@@ -15,10 +15,34 @@ model Admin {
 
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
+  sessions  AdminSession[]
 
   @@index([isActive])
   @@index([telegramId])
   @@map("admins")
+}
+
+model AdminSession {
+  id         String    @id @default(uuid())
+  adminId    String    @map("admin_id")
+  admin      Admin     @relation(fields: [adminId], references: [id], onDelete: Cascade)
+  createdAt  DateTime  @default(now()) @map("created_at")
+  lastSeenAt DateTime  @default(now()) @map("last_seen_at")
+  revokedAt  DateTime? @map("revoked_at")
+  tokenVersion Int      @default(0) @map("token_version")
+  rotatedAt    DateTime? @map("rotated_at")
+
+  @@index([adminId])
+  @@index([lastSeenAt])
+  @@map("admin_sessions")
+}
+
+model AdminIpBlock {
+  ip        String   @id
+  reason    String?
+  blockedAt DateTime @default(now()) @map("blocked_at")
+
+  @@map("admin_ip_blocks")
 }
 
 model AdminLoginRequest {

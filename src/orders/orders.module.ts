@@ -7,6 +7,7 @@ import { PromoModule } from '../promo/promo.module';
 import { CartModule } from '../cart/cart.module';
 import { PaymentModule } from '../payment/payment.module';
 import { DeliveryModule } from '../delivery/delivery.module';
+import { PaymentMonitorService } from './payment-monitor.service';
 
 @Module({
   imports: [
@@ -18,7 +19,7 @@ import { DeliveryModule } from '../delivery/delivery.module';
     DeliveryModule,
   ],
   controllers: [OrdersController],
-  providers: [OrdersService],
+  providers: [OrdersService, PaymentMonitorService],
   exports: [OrdersService],
 })
 export class OrdersModule {}

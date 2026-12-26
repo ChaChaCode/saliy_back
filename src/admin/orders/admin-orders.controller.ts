@@ -95,6 +95,42 @@ export class AdminOrdersController {
     res.send(csv);
   }
 
+  @Get('dispatch.csv')
+  async exportDispatch(@Res() res: Response) {
+    const csv = await this.adminOrdersService.exportToCsv({}, true);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="cdek-print-${new Date().toISOString().slice(0, 10)}.csv"`);
+    res.send(csv);
+  }
+
+  @Get('export.xlsx')
+  async exportXlsx(
+    @Res() res: Response,
+    @Query('status') status?: OrderStatus,
+    @Query('isPaid') isPaid?: string,
+    @Query('search') search?: string,
+    @Query('dateFrom') dateFrom?: string,
+    @Query('dateTo') dateTo?: string,
+  ) {
+    const file = await this.adminOrdersService.exportToXlsx({
+      status, isPaid: isPaid === 'true' ? true : isPaid === 'false' ? false : undefined,
+      search, dateFrom, dateTo,
+    });
+    this.sendXlsx(res, file, 'orders');
+  }
+
+  @Get('dispatch.xlsx')
+  async exportDispatchXlsx(@Res() res: Response) {
+    const file = await this.adminOrdersService.exportToXlsx({}, true);
+    this.sendXlsx(res, file, 'cdek-print');
+  }
+
+  private sendXlsx(res: Response, file: Buffer, name: string) {
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${name}-${new Date().toISOString().slice(0, 10)}.xlsx"`);
+    res.send(file);
+  }
+
   /**
    * Список всех заказов с фильтрами
    * GET /api/admin/orders
@@ -194,6 +230,11 @@ export class AdminOrdersController {
     return this.adminOrdersService.updatePayment(orderNumber, dto);
   }
 
+  @Post(':orderNumber/payment/refresh')
+  refreshPayment(@Param('orderNumber') orderNumber: string) {
+    return this.adminOrdersService.refreshPayment(orderNumber);
+  }
+
   /**
    * Изменить статус заказа
    * PATCH /api/admin/orders/:orderNumber/status
@@ -269,6 +310,11 @@ export class AdminOrdersController {
     return this.adminOrdersService.recreateCdekInvoice(orderNumber);
   }
 
+  @Post(':orderNumber/cdek/sync-items')
+  syncCdekItems(@Param('orderNumber') orderNumber: string) {
+    return this.adminOrdersService.syncCdekItems(orderNumber);
+  }
+
   /**
    * Скачать квитанцию (накладную) CDEK в PDF
    * GET /api/admin/orders/:orderNumber/waybill.pdf
@@ -300,5 +346,10 @@ export class AdminOrdersController {
       dto.subject,
       dto.message,
     );
+  }
+
+  @Post(':orderNumber/receipt/resend')
+  resendReceipt(@Param('orderNumber') orderNumber: string) {
+    return this.adminOrdersService.resendReceipt(orderNumber);
   }
 }

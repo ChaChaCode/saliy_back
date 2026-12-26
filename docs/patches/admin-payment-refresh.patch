@@ -1,0 +1,181 @@
+diff --git a/docs/orders.md b/docs/orders.md
+index 0498f83..5be1ec7 100644
+--- a/docs/orders.md
++++ b/docs/orders.md
+@@ -178,6 +178,16 @@ CDEK позволяет менять данные только пока посы
+ 
+ ---
+ 
++### Проверить оплату у банка
++
++**POST** `/api/admin/orders/:orderNumber/payment/refresh` — без тела, с авторизацией администратора. Запрашивает состояние платежа у Т-Банка или Яндекс Пэй и обновляет заказ после сверки реквизитов и суммы.
++
++Ответ: `orderNumber`, `paymentMethod`, `paymentId`, `bankStatus` (исходный статус), `paymentStatus` (`PENDING`, `PAID`, `FAILED`, `CANCELED`, `REFUNDED`), `bankAmount` (рубли или `null`), `checkedAt` (ISO UTC), `isPaid`, `status`, `inventoryReleased`, `total`, `refundedAmount`, `cancelReason`. Для `PARTIAL_REFUNDED` у Т-Банка `paymentStatus: PAID`, а `bankAmount` может отличаться от первоначальной суммы заказа.
++
++Кнопка «Проверить оплату» показывается для `CARD_ONLINE`/`YANDEX_PAY` с заполненным `paymentId`. После проверки обновляются карточка, списки и статистика заказов. Если `isPaid: true` и `inventoryReleased: true`, деньги получены, но товар не зарезервирован: нужно проверить наличие и повторить создание накладной СДЭК. Проверка не выполняет возврат денег.
++
++Ошибки: `404` — заказ не найден, `400` — нет сессии, неподдерживаемый способ или несовпадение реквизитов/суммы, `502` — платёжная система недоступна.
++
+ ## 4.3. Создать заказ вручную (менеджером)
+ 
+ **POST** `/api/admin/orders`
+diff --git a/src/components/elements/order/OrderPaymentActions.tsx b/src/components/elements/order/OrderPaymentActions.tsx
+index 650fa2e..9c516b6 100644
+--- a/src/components/elements/order/OrderPaymentActions.tsx
++++ b/src/components/elements/order/OrderPaymentActions.tsx
+@@ -5,7 +5,7 @@ import {
+ 	PAYMENT_METHOD_OPTIONS,
+ 	orderPaymentLabel
+ } from '@/constants/orderStatus'
+-import { useUpdatePayment } from '@/hooks/useOrderMutations'
++import { useRefreshPayment, useUpdatePayment } from '@/hooks/useOrderMutations'
+ import type { Order, PaymentMethod } from '@/types/order'
+ import { useState } from 'react'
+ import { getApiErrorMessage } from '@/utils/apiError.utils'
+@@ -19,6 +19,24 @@ export function OrderPaymentActions({ order }: { order: Order }) {
+ 	// (PATCH /payment). Типовой кейс: клиент оплатил по реквизитам →
+ 	// ставят BANK_TRANSFER и paid:true.
+ 	const updatePayment = useUpdatePayment(order.orderNumber)
++	const refreshPayment = useRefreshPayment(order.orderNumber)
++	const canCheckPayment =
++		!!order.paymentId &&
++		(order.paymentMethod === 'CARD_ONLINE' || order.paymentMethod === 'YANDEX_PAY')
++	const paymentCheck = refreshPayment.data?.orderNumber === order.orderNumber
++		? refreshPayment.data
++		: undefined
++	const paymentCheckLabel = paymentCheck
++		? paymentCheck.bankStatus === 'PARTIAL_REFUNDED'
++			? 'Частичный возврат'
++			: {
++				PENDING: 'Ожидается оплата',
++				PAID: 'Оплачен',
++				FAILED: 'Платёж отклонён',
++				CANCELED: 'Платёж отменён',
++				REFUNDED: 'Полный возврат'
++			}[paymentCheck.paymentStatus]
++		: ''
+ 
+ 	const [method, setMethod] = useState<string>(
+ 		order.paymentMethod ?? 'CARD_ONLINE'
+@@ -88,9 +106,23 @@ export function OrderPaymentActions({ order }: { order: Order }) {
+ 			</div>
+ 
+ 			<div className="flex flex-wrap gap-3">
++				{canCheckPayment && (
++					<Button
++						onClick={() => refreshPayment.mutate(undefined, {
++							onSuccess: () => toast.success('Статус платежа проверен'),
++							onError: error => toast.error(getApiErrorMessage(error, 'Не удалось проверить платёж'))
++						})}
++						loading={refreshPayment.isPending}
++						loadingText="Проверяем"
++						disabled={refreshPayment.isPending || updatePayment.isPending}
++					>
++						Проверить оплату
++					</Button>
++				)}
+ 				{!order.isPaid && (
+ 					<Button
+ 						onClick={handleMarkPaid}
++						disabled={refreshPayment.isPending || updatePayment.isPending}
+ 						loading={updatePayment.isPending}
+ 						loadingText="Сохраняем"
+ 					>
+@@ -100,7 +132,7 @@ export function OrderPaymentActions({ order }: { order: Order }) {
+ 
+ 				<Button
+ 					onClick={handleChangeMethod}
+-					disabled={!methodChanged}
++					disabled={!methodChanged || refreshPayment.isPending || updatePayment.isPending}
+ 					loading={updatePayment.isPending}
+ 					loadingText="Сохраняем"
+ 					className="bg-foreground/5 text-foreground! hover:bg-foreground/10"
+@@ -108,6 +140,18 @@ export function OrderPaymentActions({ order }: { order: Order }) {
+ 					Сменить способ
+ 				</Button>
+ 			</div>
++			{paymentCheck && (
++				<div className="max-w-100 rounded-3xl bg-foreground/3 px-8 py-5 text-sm" role="status" aria-live="polite">
++					<p>Статус банка: {paymentCheckLabel} ({paymentCheck.bankStatus ?? 'не получен'})</p>
++					{paymentCheck.bankAmount !== null && (
++						<p>Сумма по данным банка: {formatMoney(paymentCheck.bankAmount)}</p>
++					)}
++					<p className="mt-2 text-secondary">Проверено: {new Date(paymentCheck.checkedAt).toLocaleString('ru-RU')}</p>
++					{paymentCheck.isPaid && paymentCheck.inventoryReleased && (
++						<p className="mt-2 text-red-500">Оплата получена, но товар не зарезервирован. Проверьте наличие и нажмите «Создать накладную СДЭК».</p>
++					)}
++				</div>
++			)}
+ 		</Section>
+ 	)
+ }
+diff --git a/src/hooks/useOrderMutations.ts b/src/hooks/useOrderMutations.ts
+index 6e2df18..5d87f58 100644
+--- a/src/hooks/useOrderMutations.ts
++++ b/src/hooks/useOrderMutations.ts
+@@ -51,6 +51,14 @@ export function useUpdatePayment(orderNumber: string) {
+ 	})
+ }
+ 
++export function useRefreshPayment(orderNumber: string) {
++	const invalidate = useOrderInvalidation()
++	return useMutation({
++		mutationFn: () => ordersService.refreshPayment(orderNumber),
++		onSuccess: invalidate
++	})
++}
++
+ export function useUpdateItems(orderNumber: string) {
+ 	const invalidate = useOrderInvalidation()
+ 	return useMutation({
+diff --git a/src/services/orders.service.ts b/src/services/orders.service.ts
+index b33d27e..9a9cd67 100644
+--- a/src/services/orders.service.ts
++++ b/src/services/orders.service.ts
+@@ -8,6 +8,7 @@ import type {
+ 	OrdersListResponse,
+ 	OrderStats,
+ 	OrderStatus,
++	PaymentRefreshResponse,
+ 	RefundPayload,
+ 	RefundResponse,
+ 	UpdateCdekPayload,
+@@ -89,6 +90,11 @@ export const ordersService = {
+ 			.patch<Order>(`/admin/orders/${orderNumber}/payment`, data)
+ 			.then(r => r.data),
+ 
++	refreshPayment: (orderNumber: string) =>
++		api
++			.post<PaymentRefreshResponse>(`/admin/orders/${orderNumber}/payment/refresh`)
++			.then(r => r.data),
++
+ 	sendEmail: (orderNumber: string, subject: string, message: string) =>
+ 		api
+ 			.post<{
+diff --git a/src/types/order.ts b/src/types/order.ts
+index 5a7d098..3a10b58 100644
+--- a/src/types/order.ts
++++ b/src/types/order.ts
+@@ -198,6 +198,22 @@ export type UpdatePaymentPayload = {
+ 	paid?: boolean;
+ };
+ 
++export type PaymentRefreshResponse = {
++	orderNumber: string;
++	paymentMethod: PaymentMethod;
++	paymentId: string;
++	bankStatus: string | null;
++	paymentStatus: 'PENDING' | 'PAID' | 'FAILED' | 'CANCELED' | 'REFUNDED';
++	bankAmount: number | null;
++	checkedAt: string;
++	isPaid: boolean;
++	status: OrderStatus;
++	inventoryReleased: boolean;
++	total: number;
++	refundedAmount: number;
++	cancelReason: string | null;
++};
++
+ export type CdekBulkResult = {
+ 	total: number;
+ 	created?: number;

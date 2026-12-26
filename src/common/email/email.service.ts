@@ -193,7 +193,7 @@ export class EmailService {
       paymentMethod: string;
       paymentUrl?: string;
     },
-  ): Promise<void> {
+  ): Promise<boolean> {
     // Преобразуем enum в читаемый текст
     const paymentMethodNames: Record<string, string> = {
       SBP_TOCHKA: 'СБП (БАНК ТОЧКА)',
@@ -388,7 +388,7 @@ export class EmailService {
       `,
     };
 
-    await this.safeSend(mailOptions);
+    return this.safeSend(mailOptions);
   }
 
   /**

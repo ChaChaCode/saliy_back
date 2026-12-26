@@ -1,3 +1,4 @@
+import { isPrivateIp, isValidIp, lookupIpGeo } from '../utils/ip-geo.utils';
 import {
   CanActivate,
   ExecutionContext,
@@ -12,6 +13,10 @@ import { SimpleCacheService } from '../cache/simple-cache.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { getAdminSecret } from '../utils/jwt-secrets';
 import { telegramApiBase, TELEGRAM_TIMEOUT_MS } from '../utils/telegram-api';
+import {
+  assertAdminTokenPayload,
+  touchAdminSession,
+} from '../utils/admin-session.util';
 
 interface FailedAttempt {
   count: number;
@@ -39,7 +44,6 @@ export class AdminGuard implements CanActivate {
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const request = context.switchToHttp().getRequest();
     const ip = this.getClientIP(request);
-    const userAgent = request.headers['user-agent'] || '';
 
     // Токен только из httpOnly cookie, заголовок Authorization не принимается.
     const cookieToken = request.cookies?.adminToken;
@@ -81,35 +85,20 @@ export class AdminGuard implements CanActivate {
     const token: string | null = cookieToken || null;
 
     if (!token) {
-      await this.recordFailedAttempt(ip, userAgent);
       throw new UnauthorizedException('Требуется авторизация');
     }
 
-    try {
-      const result = await this.validateToken(request, token);
-
-      // Успешная авторизация - сбрасываем счётчик
-      if (result) {
-        await this.clearFailedAttempts(ip);
-      }
-
-      return result;
-    } catch (error) {
-      // Записываем неудачную попытку только для auth ошибок
-      if (error instanceof UnauthorizedException) {
-        await this.recordFailedAttempt(ip, userAgent);
-      }
-      throw error;
+    const result = await this.validateToken(request, token);
+    if (result) {
+      await this.clearFailedAttempts(ip);
     }
+    return result;
   }
 
   /**
    * Проверка JWT токена из cookie
    */
-  private async validateToken(
-    request: any,
-    token: string,
-  ): Promise<boolean> {
+  private async validateToken(request: any, token: string): Promise<boolean> {
     try {
       // Проверяем, не отозван ли токен
       const revokedKey = `${REVOKED_TOKEN_PREFIX}${token}`;
@@ -122,6 +111,7 @@ export class AdminGuard implements CanActivate {
         secret: getAdminSecret(),
         algorithms: ['HS256'],
       });
+      assertAdminTokenPayload(payload);
 
       // Проверяем что это админский токен
       if (payload.type !== 'admin') {
@@ -133,8 +123,12 @@ export class AdminGuard implements CanActivate {
       });
 
       if (!admin || !admin.isActive) {
-        throw new UnauthorizedException('Администратор не найден или неактивен');
+        throw new UnauthorizedException(
+          'Администратор не найден или неактивен',
+        );
       }
+
+      await touchAdminSession(this.prisma, payload, token);
 
       request.admin = {
         id: admin.id,
@@ -147,7 +141,20 @@ export class AdminGuard implements CanActivate {
       if (error instanceof UnauthorizedException) {
         throw error;
       }
-      throw new UnauthorizedException('Недействительный или истёкший токен');
+      if (
+        ['TokenExpiredError', 'JsonWebTokenError', 'NotBeforeError'].includes(
+          error?.name,
+        )
+      ) {
+        if (error.name === 'JsonWebTokenError') {
+          await this.recordFailedAttempt(
+            this.getClientIP(request),
+            request.headers['user-agent'] || '',
+          );
+        }
+        throw new UnauthorizedException('Недействительный или истёкший токен');
+      }
+      throw error;
     }
   }
 
@@ -170,6 +177,15 @@ export class AdminGuard implements CanActivate {
   private async checkDatabaseBlock(
     ip: string,
   ): Promise<{ blocked: boolean; blockedAt?: Date; reason?: string }> {
+    const persistent = await this.prisma.adminIpBlock.findUnique({
+      where: { ip },
+    });
+    if (persistent)
+      return {
+        blocked: true,
+        blockedAt: persistent.blockedAt,
+        reason: persistent.reason ?? undefined,
+      };
     const blockKey = `admin:permanent_block:${ip}`;
     const blockData = await this.cacheService.get<{
       blockedAt: string;
@@ -288,7 +304,7 @@ export class AdminGuard implements CanActivate {
       const response = await fetch(
         `${telegramApiBase()}/bot${botToken}/sendMessage`,
         {
-        signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
+          signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -344,35 +360,24 @@ export class AdminGuard implements CanActivate {
   private async getGeoLocation(
     ip: string,
   ): Promise<{ country: string; city: string; isp: string }> {
-    try {
-      if (
-        ip === '127.0.0.1' ||
-        ip === '::1' ||
-        ip.startsWith('192.168.') ||
-        ip.startsWith('10.')
-      ) {
-        return { country: 'Local', city: 'Local', isp: 'Local Network' };
-      }
-
-      const response = await fetch(
-        `http://ip-api.com/json/${ip}?fields=status,country,city,isp&lang=ru`,
-      );
-      const data = await response.json();
-
-      if (data.status === 'success') {
-        return {
-          country: data.country || 'Неизвестно',
-          city: data.city || 'Неизвестно',
-          isp: data.isp || 'Неизвестно',
-        };
-      }
-    } catch (error) {
-      this.logger.debug(
-        `Failed to get geolocation for IP ${ip}: ${error.message}`,
-      );
+    const clean = ip?.startsWith('::ffff:') ? ip.slice(7) : ip;
+    if (isValidIp(clean) && isPrivateIp(clean)) {
+      return { country: 'Local', city: 'Local', isp: 'Local Network' };
     }
 
-    return { country: 'Неизвестно', city: 'Неизвестно', isp: 'Неизвестно' };
+    // ipwho.is → ipinfo.io (lookupIpGeo): ip-api.com с прода недоступен
+    // с 18.11.2026, и каждый вход ждал обрыва ~10 секунд.
+    const geo = await lookupIpGeo(clean, {
+      onError: (source, error) =>
+        this.logger.warn(
+          `Failed to get geolocation for IP ${clean} (${source}): ${(error instanceof Error ? error.message : String(error))}`,
+        ),
+    });
+    return {
+      country: geo?.country || 'Неизвестно',
+      city: geo?.city || 'Неизвестно',
+      isp: geo?.isp || 'Неизвестно',
+    };
   }
 
   /**

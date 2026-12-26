@@ -7,6 +7,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { DeliveryService } from '../delivery/delivery.service';
 import { UpdateDeliveryLocationDto } from './dto/update-delivery-location.dto';
 import { S3StorageService } from '../common/storage/s3-storage.service';
+import { requirePhoneE164 } from '../common/utils/phone.util';
 
 /**
  * Дата рождения хранится в UTC midnight. Возвращаем фронту строку DD.MM.YYYY,
@@ -130,6 +131,9 @@ export class AuthService {
   }
 
   async updateProfile(userId: string, data: any) {
+    if (data.phone !== undefined && data.phone !== '') {
+      data = { ...data, phone: requirePhoneE164(data.phone) };
+    }
     // Дата рождения меняется не чаще раза в год. Очистка (null) тоже считается
     // изменением — иначе правило обходится: очистить и сразу указать новую.
     if (data.birthdate !== undefined) {

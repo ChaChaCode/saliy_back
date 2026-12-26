@@ -12,6 +12,8 @@ export class AdminSettingsService {
    */
   async findAll() {
     const settings = await this.prisma.setting.findMany({
+      // Delivery receipts are internal monitor state, not editable site settings.
+      where: { NOT: { OR: [{ key: { startsWith: 'payment_stock_alert:' } }, { key: { startsWith: 'cdek_dispatch:' } }] } },
       orderBy: { key: 'asc' },
     });
 

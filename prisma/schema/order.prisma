@@ -90,7 +90,6 @@ model OrderItem {
   // Количество и цены
   quantity Int
   isPreorder Boolean @default(false) @map("is_preorder")
-  preorderReady Boolean @default(false) @map("preorder_ready")
   price    Float
   discount Float   @default(0)
 
