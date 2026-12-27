@@ -38,6 +38,8 @@ export interface TbankReceipt {
 
 export interface TbankRefundOptions {
   full?: boolean;
+  orderNumber?: string;
+  remainingKop?: number;
   receipt?: TbankReceipt;
   externalRequestId?: string;
 }
@@ -169,6 +171,12 @@ export class TbankPayService {
       data?.Success !== true ||
       (!acceptDeclineCode && String(data.ErrorCode) !== '0')
     ) {
+      if (String(data?.ErrorCode) === '309' &&
+          data?.Details?.includes('request.validate.expected.receipt')) {
+        throw new BadGatewayException(
+          'Т-Банк требует фискальный чек (309). Проверьте подключение кассы, СНО и НДС.',
+        );
+      }
       const reason = exposeBankMessage
         ? [data?.ErrorCode, data?.Message, data?.Details]
             .filter(
@@ -301,7 +309,7 @@ export class TbankPayService {
    * Возврат денег по оплаченному платежу.
    *
    * Полный возврат:
-   * Amount не передаётся.
+   * Без явного чека Amount не передаётся.
    *
    * Частичный возврат:
    * передаётся Amount и, при необходимости, Receipt.
@@ -330,6 +338,10 @@ export class TbankPayService {
       throw new BadGatewayException('Идентификатор платежа не совпадает');
     }
 
+    if (options.orderNumber && state.OrderId !== options.orderNumber) {
+      throw new BadGatewayException('Платёж относится к другому заказу');
+    }
+
     if (state.Status === 'REFUNDED') {
       throw new BadRequestException(
         'Деньги по платежу уже возвращены полностью',
@@ -340,6 +352,10 @@ export class TbankPayService {
       throw new BadRequestException(
         `Возврат недоступен для статуса ${state.Status}`,
       );
+    }
+
+    if (options.remainingKop !== undefined && options.remainingKop !== state.Amount) {
+      throw new BadRequestException('Остаток в Т-Банке и заказе различается. Сверьте возвраты в банке.');
     }
 
     // Автоматически определяем полный возврат
@@ -387,9 +403,8 @@ export class TbankPayService {
       PaymentId: paymentId,
     };
 
-    // ГЛАВНОЕ ИСПРАВЛЕНИЕ ОШИБКИ 309:
-    // при полном возврате не передаём Amount.
-    if (!isFullRefund) {
+    // Касса может требовать явный чек и при возврате всей суммы.
+    if (!isFullRefund || options.receipt) {
       payload.Amount = amountKopecks;
 
       if (options.receipt) {

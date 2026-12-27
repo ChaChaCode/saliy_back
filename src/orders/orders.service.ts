@@ -6,6 +6,7 @@ import {
 import { TbankPayService, PaymentStatus } from '../payment/tbank-pay.service';
 import { YandexPayService } from '../payment/yandex-pay.service';
 import { buildYandexCart } from '../payment/yandex-pay.cart';
+import { buildTbankReceipt } from '../payment/tbank-receipt';
 import {
   Injectable,
   BadRequestException,
@@ -235,6 +236,7 @@ export class OrdersService {
             : await this.tbankPayService.registerOrder({
                 orderNumber: order.orderNumber,
                 amount: total,
+                receipt: buildTbankReceipt(order),
                 successUrl,
                 failUrl,
                 ttlMinutes: this.getPaymentLinkTtlMin(),
@@ -1218,7 +1220,12 @@ export class OrdersService {
             'Заказ оплачен не через Т-Банк: верните деньги вручную и отметьте возврат с manual: true',
           );
         if (viaBank) {
-          await this.tbankPayService.refundPayment(order.paymentId!, amountKop);
+          await this.tbankPayService.refundPayment(order.paymentId!, amountKop, {
+            receipt: buildTbankReceipt(order, amountKop),
+            full: !order.refundedAmount && amountKop === remainingKop,
+            orderNumber,
+            remainingKop,
+          });
         }
         // Яндекс Пэй: деньги возвращают в кабинете Яндекса, здесь только
         // отмечают. Не даём отметить больше, чем Яндекс реально вернул, —

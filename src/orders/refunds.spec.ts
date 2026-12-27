@@ -90,7 +90,7 @@ describe('Возврат денег', () => {
   it('полный возврат: деньги через Т-Банк в копейках, товар на склад, накладная удалена', async () => {
     const t = setup();
     const res = await t.admin.refundOrder('SALIY1', { reason: 'передумал' });
-    expect(t.bank.refundPayment).toHaveBeenCalledWith('pay-1', 1870000);
+    expect(t.bank.refundPayment).toHaveBeenCalledWith('pay-1', 1870000, expect.objectContaining({ orderNumber: 'SALIY1' }));
     expect(res.refund).toMatchObject({
       amount: 18700,
       full: true,
@@ -115,7 +115,7 @@ describe('Возврат денег', () => {
       reason: 'компенсация доставки',
       amount: 800,
     });
-    expect(t.bank.refundPayment).toHaveBeenLastCalledWith('pay-1', 80000);
+    expect(t.bank.refundPayment).toHaveBeenLastCalledWith('pay-1', 80000, expect.objectContaining({ orderNumber: 'SALIY1' }));
     expect(first.refund).toMatchObject({ full: false, stockReturned: false });
     expect(t.state().order).toMatchObject({
       status: 'CONFIRMED',
@@ -129,7 +129,7 @@ describe('Возврат денег', () => {
     ).rejects.toThrow('Можно вернуть не больше 17900 ₽');
 
     const rest = await t.admin.refundOrder('SALIY1', { reason: 'остаток' });
-    expect(t.bank.refundPayment).toHaveBeenLastCalledWith('pay-1', 1790000);
+    expect(t.bank.refundPayment).toHaveBeenLastCalledWith('pay-1', 1790000, expect.objectContaining({ orderNumber: 'SALIY1' }));
     expect(rest.refund).toMatchObject({ full: true, refundedTotal: 18700 });
     expect(t.state().order.status).toBe('REFUNDED');
   });
