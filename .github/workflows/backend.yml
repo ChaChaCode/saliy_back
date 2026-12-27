@@ -1,0 +1,47 @@
+name: Backend
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test -- --runInBand
+      - run: npm run build
+
+  production:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency: saliy-back-production
+    steps:
+      - name: Build and restart the tested revision
+        env:
+          DEPLOY_KEY: ${{ secrets.BACKEND_DEPLOY_KEY }}
+          KNOWN_HOSTS: ${{ secrets.BACKEND_KNOWN_HOSTS }}
+          TARGET: ${{ secrets.BACKEND_TARGET }}
+        run: |
+          umask 077
+          key="$RUNNER_TEMP/deploy_key"
+          hosts="$RUNNER_TEMP/known_hosts"
+          trap 'rm -f "$key" "$hosts"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$hosts"
+          ssh -i "$key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$hosts" -o ServerAliveInterval=20 -o ConnectTimeout=20 \
+            "$TARGET" "$GITHUB_SHA"

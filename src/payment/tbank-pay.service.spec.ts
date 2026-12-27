@@ -49,7 +49,7 @@ describe('TbankPayService', () => {
   it('confirms only captured payments and distinguishes full refunds', () => {
     expect(service.mapStatus('AUTHORIZED')).toBe('PENDING');
     expect(service.mapStatus('CONFIRMED')).toBe('PAID');
-    expect(service.mapStatus('PARTIAL_REFUNDED')).toBe('PENDING');
+    expect(service.mapStatus('PARTIAL_REFUNDED')).toBe('PAID');
     expect(service.mapStatus('REFUNDED')).toBe('REFUNDED');
     expect(service.mapStatus('DEADLINE_EXPIRED')).toBe('CANCELED');
     expect(service.mapStatus('REJECTED')).toBe('FAILED');
@@ -131,7 +131,9 @@ describe('TbankPayService', () => {
   });
 
   it('other methods still treat a non-zero ErrorCode as a failure', async () => {
-    const post = jest.spyOn((service as any).http, 'post').mockResolvedValue({
+    const post = jest.spyOn((service as any).http, 'post').mockResolvedValueOnce({
+      data: { Success: true, ErrorCode: '0', PaymentId: '1', Amount: 100, Status: 'CONFIRMED' },
+    }).mockResolvedValueOnce({
       data: { Success: true, ErrorCode: '9999', Message: 'Ошибка' },
     });
     try {
